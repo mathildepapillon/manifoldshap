@@ -42,7 +42,7 @@ parameters:
   
   # Latent dimension - representation capacity
   latent_dim:
-    values: [20, 24, 30, 40, 48]  # Smaller skeleton than NTU (22 vs 25 joints)
+    values: [20, 24, 30, 40, 48]
   
   # Hidden dimension - GRU capacity
   hidden_size:

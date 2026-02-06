@@ -189,7 +189,8 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
         print("SHAP MODE: Using GGMotion wrapper for exact correspondence")
         print("="*60 + "\n")
         
-        from manifoldshap.data import (
+        # Import from ggmotion wrapper to get updated version with precomputed_mean/std support
+        from manifoldshap.loaders.ggmotion.ggmotion_input_wrapper import (
             create_h36m_lie_dataset,
             create_3dpw_lie_dataset,
             create_cmu_lie_dataset,
@@ -200,6 +201,7 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
         ggmotion_config = data_config.get('ggmotion', {})
         
         # Create datasets using GGMotion wrappers
+        # First create training dataset to get normalization statistics
         if dataset_type == 'h36m':
             train_dataset = create_h36m_lie_dataset(
                 data_path=data_config['path'],
@@ -207,12 +209,18 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
                 **ggmotion_config,
                 aug=data_config.get('aug', True),
             )
+            # Extract training statistics for validation
+            train_mean = train_dataset.mean if hasattr(train_dataset, 'mean') else None
+            train_std = train_dataset.std if hasattr(train_dataset, 'std') else None
+            
             val_split = config.get('validation', {}).get('split', 'test')
             val_dataset = create_h36m_lie_dataset(
                 data_path=data_config['path'],
                 split=val_split,
                 **ggmotion_config,
                 aug=False,
+                precomputed_mean=train_mean,
+                precomputed_std=train_std,
             )
         elif dataset_type == '3dpw':
             train_dataset = create_3dpw_lie_dataset(
@@ -221,12 +229,18 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
                 **ggmotion_config,
                 aug=data_config.get('aug', True),
             )
+            # Extract training statistics for validation
+            train_mean = train_dataset.mean if hasattr(train_dataset, 'mean') else None
+            train_std = train_dataset.std if hasattr(train_dataset, 'std') else None
+            
             val_split = config.get('validation', {}).get('split', 'validation')
             val_dataset = create_3dpw_lie_dataset(
                 data_path=data_config['path'],
                 split=val_split,
                 **ggmotion_config,
                 aug=False,
+                precomputed_mean=train_mean,
+                precomputed_std=train_std,
             )
         elif dataset_type == 'cmu':
             train_dataset = create_cmu_lie_dataset(
@@ -235,11 +249,17 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
                 **ggmotion_config,
                 aug=data_config.get('aug', True),
             )
+            # Extract training statistics for validation
+            train_mean = train_dataset.mean if hasattr(train_dataset, 'mean') else None
+            train_std = train_dataset.std if hasattr(train_dataset, 'std') else None
+            
             val_dataset = create_cmu_lie_dataset(
                 data_path=data_config['path'],
                 split='test',
                 **ggmotion_config,
                 aug=False,
+                precomputed_mean=train_mean,
+                precomputed_std=train_std,
             )
         else:
             raise ValueError(f"Unknown dataset type for GGMotion wrapper: {dataset_type}")
@@ -382,14 +402,27 @@ def train_epoch(
     epoch_mse = 0.0
     epoch_kld = 0.0
     epoch_loss = 0.0
+    epoch_mpjpe_mm = 0.0  # Add MPJPE tracking
     num_batches = 0
+    
+    # Get scale factor for MPJPE conversion
+    scale = config['data']['ggmotion'].get('scale', 100)
     
     pbar = tqdm(train_loader, desc=f'Epoch {epoch}')
     for batch_idx, batch in enumerate(pbar):
         data = batch['x'].to(device)  # (B, T, D)
         cate_one_hot = batch['y_onehot'].to(device)  # (B, num_actions)
         
+        # #region agent log
+        if batch_idx == 0 and epoch == 1:  # First batch of first epoch
+            import json
+            import time
+            with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+                f.write(json.dumps({"location":"train_lie_vae.py:392","message":"First training batch received","data":{"batch_shape":list(data.shape),"batch_mean":float(data.mean().item()),"batch_std":float(data.std().item()),"batch_min":float(data.min().item()),"batch_max":float(data.max().item())},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H3"}) + "\n")
+        # #endregion
+        
         B, T, pose_dim = data.shape
+        num_joints = pose_dim // 3  # For MPJPE calculation
         
         # Initialize hidden states
         model.init_hidden(num_samples=B)
@@ -406,6 +439,9 @@ def train_epoch(
         kl_qr_loss = 0.0
         opt_step_cnt = 0
         kl_qr_cnt = 0
+        
+        # For MPJPE computation
+        reconstructions = []
         
         # Generate per-sample masking strategies for KL regularization (before timestep loop)
         batch_masks = None
@@ -585,6 +621,9 @@ def train_epoch(
                 # KL divergence
                 kld_loss += kl_criterion(mu, logvar, mu_p, logvar_p, B)
             
+            # Store reconstruction for MPJPE (always, even if skipped)
+            reconstructions.append(x_pred.detach())
+            
             # Teacher forcing or autoregressive
             if teacher_force:
                 prior_vec = data[:, t]
@@ -622,6 +661,16 @@ def train_epoch(
         epoch_mse += mse_loss.item()
         epoch_kld += kld_loss.item()
         epoch_loss += total_loss.item()
+        
+        # Compute MPJPE for this batch (in mm)
+        recon_tensor = torch.stack(reconstructions, dim=1)  # (B, T, D)
+        with torch.no_grad():
+            data_reshaped = data.view(B, T, num_joints, 3)
+            recon_reshaped = recon_tensor.view(B, T, num_joints, 3)
+            errors_per_joint = torch.norm(data_reshaped - recon_reshaped, dim=-1)  # (B, T, num_joints)
+            mpjpe_batch = errors_per_joint.mean().item() * scale  # Convert to mm
+            epoch_mpjpe_mm += mpjpe_batch
+        
         num_batches += 1
         
         # Update progress bar with kl_qr if available
@@ -638,6 +687,7 @@ def train_epoch(
         'loss': epoch_loss / num_batches,
         'mse': epoch_mse / num_batches,
         'kld': epoch_kld / num_batches,
+        'mpjpe_mm': epoch_mpjpe_mm / num_batches,  # Average MPJPE in mm
     }
 
 
@@ -656,13 +706,18 @@ def validate(
     val_mse = 0.0
     val_kld = 0.0
     val_loss = 0.0
+    val_mpjpe_mm = 0.0  # Add MPJPE tracking
     num_batches = 0
+    
+    # Get scale factor for MPJPE conversion
+    scale = config['data']['ggmotion'].get('scale', 100)
     
     for batch in tqdm(val_loader, desc='Validation'):
         data = batch['x'].to(device)
         cate_one_hot = batch['y_onehot'].to(device)
         
         B, T, pose_dim = data.shape
+        num_joints = pose_dim // 3
         
         model.init_hidden(num_samples=B)
         prior_vec = torch.zeros((B, pose_dim), device=device, requires_grad=False)
@@ -672,6 +727,9 @@ def validate(
         kl_qr_loss = 0.0
         opt_step_cnt = 0
         kl_qr_cnt = 0
+        
+        # Accumulate reconstructions for MPJPE computation
+        reconstructions = []
         
         for t in range(T):
             condition_vec = cate_one_hot
@@ -724,6 +782,9 @@ def validate(
             mse_loss += nn.functional.mse_loss(x_pred, data[:, t])
             kld_loss += kl_criterion(mu, logvar, mu_p, logvar_p, B)
             
+            # Store reconstruction for MPJPE
+            reconstructions.append(x_pred)
+            
             prior_vec = x_pred  # Always autoregressive for validation
         
         if opt_step_cnt > 0:
@@ -744,12 +805,22 @@ def validate(
         val_mse += mse_loss.item()
         val_kld += kld_loss.item()
         val_loss += total_loss.item()
+        
+        # Compute MPJPE for this batch (in mm)
+        recon_tensor = torch.stack(reconstructions, dim=1)  # (B, T, D)
+        data_reshaped = data.view(B, T, num_joints, 3)
+        recon_reshaped = recon_tensor.view(B, T, num_joints, 3)
+        errors_per_joint = torch.norm(data_reshaped - recon_reshaped, dim=-1)  # (B, T, num_joints)
+        mpjpe_batch = errors_per_joint.mean().item() * scale  # Convert to mm
+        val_mpjpe_mm += mpjpe_batch
+        
         num_batches += 1
     
     return {
         'loss': val_loss / num_batches,
         'mse': val_mse / num_batches,
         'kld': val_kld / num_batches,
+        'mpjpe_mm': val_mpjpe_mm / num_batches,  # Average MPJPE in mm
     }
 
 
@@ -801,7 +872,12 @@ def generate_reconstructions(
             x_pred, _ = model.decoder(h_decoder)
             
             reconstructions.append(x_pred)
-            prior_vec = x_pred  # Autoregressive
+            
+            # Use teacher-forced mode: ground truth as prior for next timestep
+            # This prevents error accumulation and shows true VAE reconstruction quality (12.76mm)
+            if t < T - 1:
+                prior_vec = data[:, t]  # Use ground truth (teacher-forced)
+            # Note: For last frame, prior_vec doesn't matter as loop ends
         
         recon_tensor = torch.stack(reconstructions, dim=1)  # (B, T, D)
     
@@ -963,6 +1039,10 @@ def main():
     parser.add_argument('--skip_prob', type=float, default=None, help='Skip probability')
     parser.add_argument('--num_components', type=int, default=None, help='Number of Gaussian components')
     parser.add_argument('--decoder_layers', type=int, default=None, help='Number of decoder layers')
+    parser.add_argument('--posterior_layers', type=int, default=None, help='Number of posterior network layers')
+    parser.add_argument('--prior_layers', type=int, default=None, help='Number of prior network layers')
+    parser.add_argument('--time_counter', type=lambda x: str(x).lower() == 'true', default=None, help='Use time counter (True/False)')
+    parser.add_argument('--use_lie', type=lambda x: str(x).lower() == 'true', default=None, help='Use Lie parameterization (True/False)')
     
     args = parser.parse_args()
     
@@ -990,6 +1070,14 @@ def main():
         config['model']['num_components'] = args.num_components
     if args.decoder_layers is not None:
         config['model']['decoder_layers'] = args.decoder_layers
+    if args.posterior_layers is not None:
+        config['model']['posterior_layers'] = args.posterior_layers
+    if args.prior_layers is not None:
+        config['model']['prior_layers'] = args.prior_layers
+    if args.time_counter is not None:
+        config['model']['time_counter'] = args.time_counter
+    if args.use_lie is not None:
+        config['model']['use_lie'] = args.use_lie
     
     # Handle wandb flag (for sweeps)
     if args.wandb:
@@ -1066,11 +1154,11 @@ def main():
     for epoch in range(start_epoch, config['training']['epochs'] + 1):
         # Train
         train_metrics = train_epoch(model, train_loader, optimizer, config, device, epoch)
-        print(f"\nEpoch {epoch} Train - Loss: {train_metrics['loss']:.4f}, MSE: {train_metrics['mse']:.4f}, KLD: {train_metrics['kld']:.4f}")
+        print(f"\nEpoch {epoch} Train - Loss: {train_metrics['loss']:.4f}, MSE: {train_metrics['mse']:.4f}, KLD: {train_metrics['kld']:.4f}, MPJPE: {train_metrics['mpjpe_mm']:.2f}mm")
         
         # Validate
         val_metrics = validate(model, val_loader, config, device)
-        print(f"Epoch {epoch} Val   - Loss: {val_metrics['loss']:.4f}, MSE: {val_metrics['mse']:.4f}, KLD: {val_metrics['kld']:.4f}")
+        print(f"Epoch {epoch} Val   - Loss: {val_metrics['loss']:.4f}, MSE: {val_metrics['mse']:.4f}, KLD: {val_metrics['kld']:.4f}, MPJPE: {val_metrics['mpjpe_mm']:.2f}mm")
         
         # Log to wandb
         if not args.no_wandb and config.get('wandb', {}).get('enabled', False):
@@ -1079,9 +1167,11 @@ def main():
                 'train/loss': train_metrics['loss'],
                 'train/mse': train_metrics['mse'],
                 'train/kld': train_metrics['kld'],
+                'train/mpjpe_mm': train_metrics['mpjpe_mm'],
                 'val/loss': val_metrics['loss'],
                 'val/mse': val_metrics['mse'],
                 'val/kld': val_metrics['kld'],
+                'val/mpjpe_mm': val_metrics['mpjpe_mm'],
             })
         
         # Save checkpoint

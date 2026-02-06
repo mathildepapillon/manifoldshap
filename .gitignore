@@ -217,3 +217,6 @@ test_*
 manifoldshap/models/old_lie_vae.py
 scripts/
 tests/
+models/action2motion_base.py
+results/
+analysis/

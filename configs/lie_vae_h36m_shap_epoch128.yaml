@@ -1,0 +1,85 @@
+# Lie VAE Configuration for Human 3.6M - Matching epoch128 checkpoint
+# ============================================================================
+# This config matches the architecture of best_epoch128_val0.0283.pth
+# Key parameters from the trained model:
+#   - num_components: 3 (not 2!)
+#   - decoder_layers: 1 (not 2!)
+
+# Model Architecture (matching checkpoint)
+model:
+  type: lie_vae
+  input_size: 66           # 22 joints × 3 coordinates (GGMotion filtered joints)
+  latent_dim: 30          
+  hidden_size: 256        
+  num_actions: 15          # 15 H36M action classes
+  prior_layers: 1         
+  posterior_layers: 1     
+  decoder_layers: 1        # CHECKPOINT: decoder has 1 layer (not 2!)
+  num_components: 3        # CHECKPOINT: GMM has 3 components (not 2!)
+  use_lie: true           
+  time_counter: true      
+
+# Data Configuration - SHAP MODE
+data:
+  path: /home/papillon/code/manifoldshap/data/h36m/h36m
+  use_ggmotion_wrapper: true
+  aug: true
+  
+  # GGMotion-specific parameters
+  ggmotion:
+    input_n: 10      # Input frames (what we perturb for SHAP)
+    output_n: 10     # Output frames (GGMotion prediction target, not used by Lie VAE)
+    scale: 100       # GGMotion uses scale=100 (divide by 100)
+    sample_rate: 2   # Downsample 50Hz → 25Hz
+    hop: -1          # Graph hop parameter
+
+# Training Configuration (not used for inference, but needed for compatibility)
+training:
+  epochs: 200
+  batch_size: 128
+  val_batch_size: 128
+  lr: 0.00024
+  weight_decay: 0.000065
+  lambda_kld: 0.0048
+  lambda_kl_qr: 0.001
+  kl_qr_mask_ratio: 0.3
+  use_kl_qr: true
+  tf_ratio: 0.75
+  skip_prob: 0.1
+  use_scheduler: false
+  device: 0
+  num_workers: 8
+
+# Validation Configuration
+validation:
+  split: test              # H36M test split
+
+# WandB Logging
+wandb:
+  enabled: true
+  project: manifoldshap-lie-h36m-shap
+  entity: null
+  name: lie_vae_h36m_drift_analysis
+  log_interval: 100
+  save_interval: 10
+
+# Output Configuration
+output:
+  work_dir: ./work_dir/lie_vae_h36m_shap
+  save_best: true
+  save_last: true
+  save_visualizations: false
+  num_viz_sequences: 5
+  viz_frames: 10
+  show_masked_input: false
+
+# Dataset Info
+dataset_info:
+  source: GGMotion H36motion3D
+  subjects_train: [1, 6, 7, 8, 9]
+  subjects_test: [5]
+  subjects_val: [11]
+  actions: 15 classes
+  joints: 22 (filtered from 32)
+  fps: 25 (downsampled from 50)
+  sequence_length: 10 frames (0.4s at 25Hz)

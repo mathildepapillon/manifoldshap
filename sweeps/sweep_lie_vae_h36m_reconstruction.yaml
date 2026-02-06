@@ -33,7 +33,7 @@ early_terminate:
 parameters:
   # Fixed parameters
   config:
-    value: train_configs/lie_vae_h36m_shap.yaml
+    value: configs/lie_vae_h36m_shap.yaml
   
   # ============= Architecture Parameters =============
   # Explore balanced encoder/decoder capacity
@@ -44,9 +44,17 @@ parameters:
   # Hidden dimension - GRU/encoder capacity
   hidden_size:
     values: [64, 128, 256] 
+  use_lie:
+    values: [true, false]
+  time_counter:
+    values: [true, false]
   
   # Decoder layers - reconstruction capacity
   # CRITICAL: Balance with encoder capacity
+  prior_layers:
+    values: [1, 2, 3]
+  posterior_layers:
+    values: [1, 2, 3]
   decoder_layers:
     values: [1, 2, 3]
   
@@ -79,7 +87,7 @@ parameters:
   
   # Batch size - throughput vs convergence tradeoff
   batch_size:
-    values: [96, 128, 192, 256]  # More options than previous [64, 128, 256]
+    values: [64, 128, 256]  # More options than previous [64, 128, 256]
   
   # Weight decay - L2 regularization
   weight_decay:

@@ -79,7 +79,12 @@ def generate_reconstruction(
             x_pred, _ = model.decoder(h_decoder)
             
             x_recon.append(x_pred)
-            prior_vec = x_pred
+            
+            # Use teacher-forced mode: ground truth as prior for next timestep
+            # This prevents error accumulation and shows true VAE reconstruction quality (12.76mm)
+            if t < T - 1:
+                prior_vec = x_batch[:, t]  # Use ground truth (teacher-forced)
+            # Note: For last frame, prior_vec doesn't matter as loop ends
     
     x_recon = torch.cat(x_recon, dim=0)  # (T, D)
     
@@ -157,7 +162,12 @@ def generate_manifold_perturbation(
             x_pred, _ = model.decoder(h_decoder)
             
             x_recon.append(x_pred)
-            prior_vec = x_pred
+            
+            # Use teacher-forced mode: ground truth as prior for next timestep
+            # This prevents error accumulation and shows clean perturbation effect (not contaminated by drift)
+            if t < T - 1:
+                prior_vec = x_batch[:, t]  # Use ground truth (teacher-forced)
+            # Note: For last frame, prior_vec doesn't matter as loop ends
     
     x_recon = torch.cat(x_recon, dim=0)  # (T, D)
     

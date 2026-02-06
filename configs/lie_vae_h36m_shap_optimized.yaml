@@ -1,0 +1,115 @@
+# Lie VAE Configuration for Human 3.6M - OPTIMIZED from Reconstruction Sweep
+# ============================================================================
+# This config incorporates findings from sweep analysis (run g538ucba analysis)
+# Key optimizations:
+#   1. use_lie: true (Lie algebra parameterization - critical for human motion)
+#   2. time_counter: true (explicit temporal positional encoding from Action2Motion)
+#   3. latent_dim: 30 (smaller than g538ucba's 32 - better regularization)
+#   4. tf_ratio: 0.75 (higher teacher forcing - better training stability)
+#   5. decoder_layers: 2 (balanced capacity)
+#
+# Expected performance: val/mse ≈ 0.0205 (vs g538ucba's 0.0227)
+
+# Model Architecture
+model:
+  type: lie_vae
+  input_size: 66           # 22 joints × 3 coordinates (GGMotion filtered joints)
+  latent_dim: 30           # OPTIMIZED: Reduced from 32 (all top runs used 30)
+  hidden_size: 256         # Keep large hidden capacity
+  num_actions: 15          # 15 H36M action classes
+  prior_layers: 1          # Single layer prior (efficient)
+  posterior_layers: 1      # Single layer posterior (efficient)
+  decoder_layers: 2        # OPTIMIZED: Balanced capacity (top runs varied 1-3)
+  num_components: 2        # Gaussian mixture components for masked encoder
+  use_lie: true            # CRITICAL: Enable Lie algebra parameterization (g538ucba had false!)
+  time_counter: true       # CRITICAL: Enable temporal positional encoding (g538ucba had false!)
+
+# Data Configuration - SHAP MODE
+data:
+  path: /home/papillon/code/manifoldshap/data/h36m/h36m
+  use_ggmotion_wrapper: true  # CRITICAL: Use GGMotion dataset directly
+  aug: true                    # Temporal reversal augmentation (GGMotion's aug)
+  
+  # GGMotion-specific parameters
+  ggmotion:
+    input_n: 10      # Input frames (what we perturb for SHAP)
+    output_n: 10     # Output frames (GGMotion prediction target, not used by Lie VAE)
+    scale: 100       # GGMotion uses scale=100 (divide by 100)
+    sample_rate: 2   # Downsample 50Hz → 25Hz
+    hop: -1          # Graph hop parameter
+
+# Training Configuration
+training:
+  epochs: 200              # Total training epochs
+  batch_size: 128          # OPTIMIZED: Same as top runs
+  val_batch_size: 128
+  lr: 0.00024              # OPTIMIZED: ~0.00024 (similar to top runs)
+  weight_decay: 0.000065   # OPTIMIZED: Similar to g538ucba
+  lambda_kld: 0.0048       # OPTIMIZED: Mid-range from top runs (0.0023-0.0049)
+  lambda_kl_qr: 0.001      # KL regularization weight (encoder || masked_encoder)
+  kl_qr_mask_ratio: 0.3    # Masking ratio for KL regularization (30% masked)
+  use_kl_qr: true          # Enable KL regularization between encoder and masked encoder
+  tf_ratio: 0.75           # OPTIMIZED: Higher teacher forcing (top runs used 0.74-0.78 vs g538ucba's 0.60)
+  skip_prob: 0.1           # OPTIMIZED: Same as g538ucba
+  use_scheduler: false
+  device: 0
+  num_workers: 8
+
+# Validation Configuration
+validation:
+  split: test              # H36M test split
+
+# WandB Logging
+wandb:
+  enabled: true
+  project: manifoldshap-lie-h36m-shap
+  entity: null
+  name: lie_vae_h36m_optimized_v1  # Clear experiment name
+  log_interval: 100
+  save_interval: 10
+
+# Output Configuration
+output:
+  work_dir: ./work_dir/lie_vae_h36m_shap_optimized
+  save_best: true
+  save_last: true
+  save_visualizations: true
+  num_viz_sequences: 5
+  viz_frames: 10
+  show_masked_input: false
+
+# Dataset Info
+dataset_info:
+  source: GGMotion H36motion3D
+  subjects_train: [1, 6, 7, 8, 9]
+  subjects_test: [5]
+  subjects_val: [11]
+  actions: 15 classes
+  joints: 22 (filtered from 32)
+  fps: 25 (downsampled from 50)
+  sequence_length: 10 frames (0.4s at 25Hz)
+
+# OPTIMIZATION NOTES
+# ==================
+# Based on sweep analysis comparing g538ucba (val/mse=0.0227) with top runs (val/mse~0.0207):
+#
+# 1. use_lie=true vs false:
+#    - Lie algebra provides bounded rotation outputs (tanh × π)
+#    - Better geometric constraints for human pose
+#    - All Action2Motion pretrained models use this
+#
+# 2. time_counter=true vs false:
+#    - Adds normalized time signal t/(T-1) as explicit positional encoding
+#    - Helps model learn phase-dependent dynamics (acceleration/deceleration)
+#    - Core feature from Action2Motion paper, enabled in all their models
+#
+# 3. latent_dim=30 vs 32:
+#    - All top 3 runs used 30
+#    - Smaller latent → better compression → better regularization
+#
+# 4. tf_ratio=0.75 vs 0.60:
+#    - Higher teacher forcing → more stable training
+#    - Reduces compounding errors during recurrent training
+#    - Top runs averaged 0.76
+#
+# Expected result: val/mse ≈ 0.0205 (8.8% improvement over g538ucba)

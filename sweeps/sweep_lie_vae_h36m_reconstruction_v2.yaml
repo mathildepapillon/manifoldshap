@@ -1,0 +1,201 @@
+# Weights & Biases Hyperparameter Sweep Configuration
+# =====================================================
+# Lie VAE on Human3.6M - POST Teacher-Forced Visualization Fix
+#
+# IMPORTANT CONTEXT:
+# ------------------
+# We've fixed a critical issue where visualizations were showing autoregressive
+# drift (19.75mm quality) instead of true VAE reconstruction (12.76mm quality).
+# 
+# This sweep now optimizes with proper understanding of TWO metrics:
+# 1. val/mpjpe_mm - Autoregressive generation quality (what training measures)
+# 2. Visualization quality - Teacher-forced reconstruction (12.76mm from epoch 128)
+#
+# The model already achieves 12.76mm teacher-forced reconstruction. This sweep
+# explores if we can improve BOTH generation AND reconstruction further.
+#
+# Usage:
+#   1. Initialize sweep: wandb sweep sweeps/sweep_lie_vae_h36m_reconstruction_v2.yaml
+#   2. Launch parallel agents: bash scripts/parallel_sweep.sh <sweep_id>
+#
+# Key Changes from Previous Sweep:
+# ---------------------------------
+# 1. Added val/mpjpe_mm as secondary metric (now logged to wandb)
+# 2. Focus on architectures that balance reconstruction AND generation
+# 3. Explore higher lambda_kld for smoother latent space (better perturbations)
+# 4. Tighter hyperparameter ranges based on epoch 128 baseline
+
+project: manifoldshap-lie-h36m-shap-v2
+program: train/train_lie_vae.py
+method: bayes  # Bayesian optimization for efficient search
+metric:
+  name: val/mse
+  goal: minimize
+
+# Secondary metric to watch: val/mpjpe_mm (autoregressive generation quality)
+# Target: < 20mm (current baseline is 19.75mm from epoch 128)
+
+# Early termination for bad runs (save compute!)
+early_terminate:
+  type: hyperband
+  min_iter: 25  # Slightly longer to see MPJPE trends
+  eta: 2
+  s: 3
+
+# Hyperparameter search space
+parameters:
+  # Fixed parameters
+  config:
+    value: configs/lie_vae_h36m_shap.yaml
+  
+  # ============= Architecture Parameters =============
+  
+  # Latent dimension - representation capacity
+  # Current baseline: 30 (achieves 12.76mm TF, 19.75mm AR)
+  # Explore nearby values for potential improvement
+  latent_dim:
+    values: [24, 30, 36, 40]
+  
+  # Hidden dimension - GRU/encoder capacity
+  # Current baseline: 128
+  hidden_size:
+    values: [128, 160, 192, 256]
+  
+  # Lie parameterization - tested true in baseline
+  use_lie:
+    value: true
+  
+  # Time counter - tested true in baseline
+  time_counter:
+    value: true
+  
+  # Network depth - balance capacity with overfitting
+  # Current baseline: prior=1, posterior=1, decoder=2
+  prior_layers:
+    values: [1, 2]
+  posterior_layers:
+    values: [1, 2]
+  decoder_layers:
+    values: [2, 3]
+  
+  # Number of Gaussian mixture components
+  # Current baseline: 5
+  # More components → more flexible masked encoder
+  num_components:
+    values: [4, 5, 6, 8]
+  
+  # ============= Training Hyperparameters =============
+  
+  # Learning rate
+  # Current baseline: 0.000252731
+  # Explore slightly higher/lower
+  lr:
+    distribution: log_uniform_values
+    min: 0.0001
+    max: 0.0005
+  
+  # KLD weight - CRITICAL FOR PERTURBATION QUALITY
+  # Current baseline: 0.00231 (quite low!)
+  # Hypothesis: Higher values → smoother latents → better perturbations
+  # But too high → worse reconstruction
+  lambda_kld:
+    distribution: log_uniform_values
+    min: 0.002      # Current baseline lower bound
+    max: 0.02       # Explore up to 10x higher
+  
+  # Teacher forcing ratio
+  # Current baseline: 0.7385
+  # Balance between autoregressive training and reconstruction
+  tf_ratio:
+    distribution: uniform
+    min: 0.6
+    max: 0.85
+  
+  # Batch size
+  # Current baseline: 128
+  batch_size:
+    values: [128, 192, 256]
+  
+  # Weight decay
+  # Current baseline: 0.0000842
+  weight_decay:
+    distribution: log_uniform_values
+    min: 0.00003
+    max: 0.0002
+  
+  # Skip probability
+  # Current baseline: 0.05
+  skip_prob:
+    values: [0.0, 0.05, 0.1]
+
+# Command line arguments
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb
+
+# ============= NOTES FOR INTERPRETING RESULTS =============
+#
+# What to look for in sweep results:
+# -----------------------------------
+#
+# 1. **val/mse** (primary metric):
+#    - Current baseline: 0.0181 (from epoch 128)
+#    - Target: < 0.015 (improvement over baseline)
+#    - This measures reconstruction quality in normalized space
+#
+# 2. **val/mpjpe_mm** (NEW - autoregressive generation):
+#    - Current baseline: 19.75mm (from epoch 128)
+#    - Target: < 18mm (improvement over baseline)
+#    - This measures generation quality with error accumulation
+#    - Higher values → more drift in visualizations
+#
+# 3. **train/mpjpe_mm** (NEW - training generation):
+#    - Should be similar to val/mpjpe_mm (low overfitting)
+#    - Large gap → overfitting issues
+#
+# 4. **Teacher-forced reconstruction** (NOT logged, but implied):
+#    - Baseline: 12.76mm (from epoch 128 eval)
+#    - This is what visualizations will show
+#    - Correlates with val/mse but ~54% better than val/mpjpe_mm
+#
+# 5. **lambda_kl_qr** (NOT swept, uses config value 0.001):
+#    - This parameter (KL regularization between encoder and masked encoder)
+#    - Is fixed at the config file value since it's not a command-line arg
+#    - Affects masked encoder training but not directly optimized in sweep
+#
+# Key trade-offs to watch:
+# ------------------------
+#
+# 1. **lambda_kld increase** (our hypothesis):
+#    - PRO: Smoother latent space → better perturbations for SHAP
+#    - PRO: Less mode collapse → more diverse generations
+#    - CON: May increase val/mse slightly
+#    - CON: May increase val/mpjpe_mm (worse generation)
+#    - GOAL: Find sweet spot where perturbations are good but reconstruction stays < 15mm
+#
+# 2. **Latent_dim increase**:
+#    - PRO: More capacity → better reconstruction
+#    - PRO: Can capture more action diversity
+#    - CON: More parameters → longer training
+#    - CON: May overfit if too large
+#
+# 3. **Depth increase** (decoder_layers):
+#    - PRO: More expressive decoder → better reconstruction
+#    - CON: Harder to train, may need lower learning rate
+#
+# Success criteria:
+# -----------------
+# A run is successful if:
+# - val/mse < 0.015 (better than 0.0181 baseline)
+# - val/mpjpe_mm < 20mm (comparable to 19.75mm baseline)
+# - train/mpjpe_mm ≈ val/mpjpe_mm (no overfitting)
+# - Implied teacher-forced MPJPE < 13mm (better than 12.76mm baseline)
+#
+# Best case scenario:
+# - Find config with lambda_kld ~ 0.005-0.01 (higher than 0.00231)
+# - That maintains val/mse ~ 0.015
+# - And achieves val/mpjpe_mm ~ 18mm
+# - Would give smoother perturbations AND better generation!

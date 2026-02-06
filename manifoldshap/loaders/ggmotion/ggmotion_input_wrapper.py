@@ -12,13 +12,22 @@ from typing import Dict, Any, List
 import torch
 import numpy as np
 from torch.utils.data import Dataset
+import time
 
 # Add GGMotion to path
 GGMOTION_PATH = Path(__file__).parent.parent.parent.parent / 'GGMotion'
-if GGMOTION_PATH.exists():
-    sys.path.insert(0, str(GGMOTION_PATH))
+GGMOTION_PATH_ABS = GGMOTION_PATH.resolve()  # Convert to absolute path
+
+# Also try common alternative location
+GGMOTION_ALT = Path('/home/papillon/code/GGMotion')
+
+if GGMOTION_PATH_ABS.exists():
+    sys.path.insert(0, str(GGMOTION_PATH_ABS))
+elif GGMOTION_ALT.exists():
+    sys.path.insert(0, str(GGMOTION_ALT))
+    print(f"Using GGMotion from: {GGMOTION_ALT}")
 else:
-    print(f"Warning: GGMotion not found at {GGMOTION_PATH}")
+    print(f"Warning: GGMotion not found at {GGMOTION_PATH_ABS} or {GGMOTION_ALT}")
 
 try:
     from utils.data_loader import H36motion3D, Pose3dPW3D, CMU_Motion3D
@@ -41,6 +50,8 @@ class GGMotionInputWrapper(Dataset):
         ggmotion_dataset: Instance of H36motion3D, Pose3dPW3D, or CMU_Motion3D
         dataset_type: 'h36m', '3dpw', or 'cmu'
         normalize: Whether to normalize data (subtract mean, divide by std) for better training
+        precomputed_mean: Optional precomputed mean for normalization (e.g., from training set)
+        precomputed_std: Optional precomputed std for normalization (e.g., from training set)
     
     Returns:
         Dict with:
@@ -58,7 +69,8 @@ class GGMotionInputWrapper(Dataset):
         >>> sample = wrapper[12345]  # Normalized version of gg_dataset[12345][0]
     """
     
-    def __init__(self, ggmotion_dataset, dataset_type: str, normalize: bool = True):
+    def __init__(self, ggmotion_dataset, dataset_type: str, normalize: bool = True, 
+                 precomputed_mean: float = None, precomputed_std: float = None):
         if not GGMOTION_AVAILABLE:
             raise ImportError(
                 "GGMotion datasets not available. "
@@ -85,10 +97,18 @@ class GGMotionInputWrapper(Dataset):
         else:
             raise ValueError(f"Unknown dataset type: {dataset_type}")
         
-        # Compute normalization statistics if requested
+        # Handle normalization statistics
         if self.normalize:
-            print(f"Computing normalization statistics for {dataset_type}...")
-            self._compute_normalization_stats()
+            if precomputed_mean is not None and precomputed_std is not None:
+                # Use precomputed statistics (e.g., from training set)
+                self.mean = precomputed_mean
+                self.std = precomputed_std
+                print(f"Using precomputed normalization statistics for {dataset_type}")
+                print(f"  mean={self.mean:.4f}, std={self.std:.4f}")
+            else:
+                # Compute statistics from this dataset
+                print(f"Computing normalization statistics for {dataset_type}...")
+                self._compute_normalization_stats()
         
         print(f"Created GGMotion wrapper for {dataset_type}")
         print(f"  Samples: {len(ggmotion_dataset)}")
@@ -99,9 +119,20 @@ class GGMotionInputWrapper(Dataset):
     
     def _compute_normalization_stats(self):
         """Compute mean and std over first 1000 samples for normalization."""
+        # #region agent log
+        import json
+        with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+            f.write(json.dumps({"location":"ggmotion_input_wrapper.py:109","message":"Starting normalization stats computation","data":{"dataset_type":self.dataset_type,"dataset_len":len(self.ggmotion_dataset)},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H1"}) + "\n")
+        # #endregion
+        
         print("  Sampling data for normalization stats...")
         samples = []
         num_samples = min(1000, len(self.ggmotion_dataset))
+        
+        # #region agent log
+        with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+            f.write(json.dumps({"location":"ggmotion_input_wrapper.py:117","message":"Sampling sequences for stats","data":{"num_samples":num_samples,"sample_stride":max(1,num_samples//100)},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H1"}) + "\n")
+        # #endregion
         
         for i in range(0, num_samples, max(1, num_samples // 100)):  # Sample 100 sequences
             input_seq, _, _ = self.ggmotion_dataset[i]
@@ -111,6 +142,11 @@ class GGMotionInputWrapper(Dataset):
         all_data = np.concatenate(samples, axis=0)  # (N, D)
         self.mean = float(all_data.mean())
         self.std = float(all_data.std())
+        
+        # #region agent log
+        with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+            f.write(json.dumps({"location":"ggmotion_input_wrapper.py:133","message":"Normalization stats computed","data":{"mean":self.mean,"std":self.std,"data_min":float(all_data.min()),"data_max":float(all_data.max()),"data_shape":list(all_data.shape)},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H1"}) + "\n")
+        # #endregion
         
         print(f"  Statistics computed: mean={self.mean:.4f}, std={self.std:.4f}")
     
@@ -136,9 +172,23 @@ class GGMotionInputWrapper(Dataset):
         # Lie VAE format: (time, joints*xyz)
         input_flat = input_seq.transpose(2, 0, 1).reshape(10, self.dim)
         
+        # #region agent log
+        if idx < 5:  # Only log first 5 samples to avoid spam
+            import json
+            with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+                f.write(json.dumps({"location":"ggmotion_input_wrapper.py:154","message":"Data before normalization","data":{"idx":idx,"normalize":self.normalize,"raw_mean":float(input_flat.mean()),"raw_std":float(input_flat.std()),"raw_min":float(input_flat.min()),"raw_max":float(input_flat.max())},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H2"}) + "\n")
+        # #endregion
+        
         # Normalize if requested (improves training, matches NTU scale)
         if self.normalize:
             input_flat = (input_flat - self.mean) / self.std
+        
+        # #region agent log
+        if idx < 5:  # Only log first 5 samples
+            import json
+            with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+                f.write(json.dumps({"location":"ggmotion_input_wrapper.py:165","message":"Data after normalization","data":{"idx":idx,"normalized":self.normalize,"final_mean":float(input_flat.mean()),"final_std":float(input_flat.std()),"final_min":float(input_flat.min()),"final_max":float(input_flat.max())},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H2"}) + "\n")
+        # #endregion
         
         # Convert to tensor
         x = torch.from_numpy(input_flat).float()
@@ -185,6 +235,8 @@ def create_h36m_lie_dataset(
     sample_rate: int = 2,
     aug: bool = True,
     normalize: bool = True,
+    precomputed_mean: float = None,
+    precomputed_std: float = None,
     **kwargs
 ):
     """Create H36M Lie VAE dataset using GGMotion's preprocessing.
@@ -201,6 +253,8 @@ def create_h36m_lie_dataset(
         sample_rate: Downsample rate (default: 2 for 50Hz→25Hz).
         aug: Enable augmentation (default: True).
         normalize: Normalize data to mean=0, std=1 (default: True, recommended).
+        precomputed_mean: Optional precomputed mean from training set.
+        precomputed_std: Optional precomputed std from training set.
     
     Returns:
         GGMotionInputWrapper instance.
@@ -212,6 +266,12 @@ def create_h36m_lie_dataset(
     """
     if not GGMOTION_AVAILABLE:
         raise ImportError("GGMotion not available")
+    
+    # #region agent log
+    import json
+    with open('/home/papillon/code/manifoldshap/.cursor/debug.log', 'a') as f:
+        f.write(json.dumps({"location":"ggmotion_input_wrapper.py:228","message":"Creating H36M dataset","data":{"split":split,"normalize":normalize,"scale":scale,"sample_rate":sample_rate,"aug":aug,"input_n":input_n,"output_n":output_n},"timestamp":int(time.time()*1000),"sessionId":"debug-session","runId":"norm-check","hypothesisId":"H4"}) + "\n")
+    # #endregion
     
     # Map split names
     split_map = {'train': 0, 'test': 1, 'val': 2}
@@ -235,7 +295,9 @@ def create_h36m_lie_dataset(
     print(f"GGMotion H36M dataset created: {len(ggmotion_ds)} samples")
     
     # Wrap for Lie VAE with normalization
-    return GGMotionInputWrapper(ggmotion_ds, 'h36m', normalize=normalize)
+    return GGMotionInputWrapper(ggmotion_ds, 'h36m', normalize=normalize,
+                                 precomputed_mean=precomputed_mean,
+                                 precomputed_std=precomputed_std)
 
 
 def create_3dpw_lie_dataset(
@@ -246,6 +308,8 @@ def create_3dpw_lie_dataset(
     scale: int = 100,
     aug: bool = True,
     normalize: bool = True,
+    precomputed_mean: float = None,
+    precomputed_std: float = None,
     **kwargs
 ):
     """Create 3DPW Lie VAE dataset using GGMotion's preprocessing.
@@ -260,6 +324,8 @@ def create_3dpw_lie_dataset(
         scale: Scale factor for GGMotion (default: 100).
         aug: Enable augmentation (default: True).
         normalize: Normalize data to mean=0, std=1 (default: True, recommended).
+        precomputed_mean: Optional precomputed mean from training set.
+        precomputed_std: Optional precomputed std from training set.
     
     Returns:
         GGMotionInputWrapper instance.
@@ -285,7 +351,9 @@ def create_3dpw_lie_dataset(
     
     print(f"GGMotion 3DPW dataset created: {len(ggmotion_ds)} samples")
     
-    return GGMotionInputWrapper(ggmotion_ds, '3dpw', normalize=normalize)
+    return GGMotionInputWrapper(ggmotion_ds, '3dpw', normalize=normalize,
+                                 precomputed_mean=precomputed_mean,
+                                 precomputed_std=precomputed_std)
 
 
 def create_cmu_lie_dataset(
@@ -297,6 +365,8 @@ def create_cmu_lie_dataset(
     sample_rate: int = 2,
     aug: bool = True,
     normalize: bool = True,
+    precomputed_mean: float = None,
+    precomputed_std: float = None,
     **kwargs
 ):
     """Create CMU Lie VAE dataset using GGMotion's preprocessing.
@@ -312,6 +382,8 @@ def create_cmu_lie_dataset(
         sample_rate: Downsample rate (default: 2).
         aug: Enable augmentation (default: True).
         normalize: Normalize data to mean=0, std=1 (default: True, recommended).
+        precomputed_mean: Optional precomputed mean from training set.
+        precomputed_std: Optional precomputed std from training set.
     
     Returns:
         GGMotionInputWrapper instance.
@@ -337,4 +409,6 @@ def create_cmu_lie_dataset(
     
     print(f"GGMotion CMU dataset created: {len(ggmotion_ds)} samples")
     
-    return GGMotionInputWrapper(ggmotion_ds, 'cmu', normalize=normalize)
+    return GGMotionInputWrapper(ggmotion_ds, 'cmu', normalize=normalize,
+                                 precomputed_mean=precomputed_mean,
+                                 precomputed_std=precomputed_std)

@@ -1,11 +1,25 @@
 """Lie VAE with GRU-based recurrent architecture.
 
-This module implements a recurrent VAE following the action-to-motion architecture
-with Lie algebra parameterization for rotation outputs. It includes:
-- GaussianGRU: Recurrent encoder outputting Gaussian distribution
-- DecoderGRULie: Recurrent decoder with Lie algebra for rotations
-- MaskedGaussianGRU: Masked encoder for coalition-based SHAP
-- LieVAE: Full VAE model with sequential processing
+This module implements a recurrent VAE based on the Action2Motion architecture
+(Guo et al., 2020) with extensions for SHAP-based explainability.
+
+Architecture Lineage:
+    Base architecture from Action2Motion (Guo et al., 2020):
+    - GaussianGRU: Recurrent encoder with Gaussian output
+    - DecoderGRU: Base recurrent decoder
+    - DecoderGRULie: Decoder with Lie algebra parameterization for rotations
+    
+    New extensions for SHAP analysis:
+    - GaussianMixtureHead: Gaussian mixture distribution head
+    - MaskEmbedding: Learned embeddings for masked features
+    - MaskedGaussianGRU: Masked encoder for coalition-based analysis
+    - LieVAE: Full VAE orchestrating all components
+
+Reference:
+    Guo, C., Zuo, X., Wang, S., Zou, S., Sun, Q., Deng, A., Gong, M., & Cheng, L. (2020).
+    Action2motion: Conditioned generation of 3d human motions.
+    In Proceedings of the 28th ACM International Conference on Multimedia (pp. 2021-2029).
+    https://arxiv.org/pdf/2007.15240.pdf
 """
 
 from typing import Tuple, Optional
@@ -18,8 +32,21 @@ import torch.nn.functional as F
 class GaussianGRU(nn.Module):
     """Recurrent Gaussian encoder using GRU cells.
     
-    Processes sequences timestep-by-timestep and outputs Gaussian
-    distribution parameters at each step.
+    ARCHITECTURE SOURCE: Action2Motion (Guo et al., 2020)
+    This class is adapted from the GaussianGRU in the original Action2Motion
+    codebase. The core architecture remains unchanged:
+    - Linear embedding of inputs
+    - Stack of GRU cells for temporal modeling
+    - Separate heads for mean (mu) and log variance (logvar)
+    - Reparameterization trick for sampling
+    
+    Changes from original:
+    - Added type hints for all methods and parameters
+    - Improved docstrings with detailed argument descriptions
+    - Modern Python formatting conventions
+    
+    The original implementation processes sequences timestep-by-timestep and 
+    outputs Gaussian distribution parameters at each step.
     
     Args:
         input_size: Input dimension (pose + action + time).
@@ -130,6 +157,18 @@ class GaussianGRU(nn.Module):
 class DecoderGRU(nn.Module):
     """Recurrent decoder using GRU cells.
     
+    ARCHITECTURE SOURCE: Action2Motion (Guo et al., 2020)
+    This class is adapted from the DecoderGRU in the original Action2Motion
+    codebase. The core architecture remains unchanged:
+    - Linear embedding of inputs (latent + conditioning)
+    - Stack of GRU cells for temporal modeling
+    - Linear output layer for pose reconstruction
+    
+    Changes from original:
+    - Added type hints for all methods and parameters
+    - Improved docstrings with detailed argument descriptions
+    - Modern Python formatting conventions
+    
     Args:
         input_size: Input dimension (pose + action + time + latent).
         output_size: Output pose dimension.
@@ -215,9 +254,27 @@ class DecoderGRU(nn.Module):
 class DecoderGRULie(DecoderGRU):
     """Decoder with Lie algebra parameterization for rotations.
     
-    The output is split into:
-    - First 3 dimensions: root translation (linear)
-    - Remaining dimensions: Lie algebra parameters (tanh * π)
+    ARCHITECTURE SOURCE: Action2Motion (Guo et al., 2020)
+    This class is adapted from the DecoderGRULie in the original Action2Motion
+    codebase. The Lie algebra parameterization approach is preserved exactly:
+    
+    Original design rationale:
+    The output is split into two parts to handle different motion components:
+    1. Root translation (first 3 dims): Linear output, no constraints
+       - Represents global position/translation of the root joint
+    2. Rotation parameters (remaining dims): Lie algebra representation
+       - Bounded to [-π, π] via tanh activation
+       - Additional linear layer (output_lie) for expressiveness
+       - Bounded range ensures valid rotation magnitudes
+    
+    The Lie algebra parameterization (exponential map) provides a continuous
+    representation of rotations in SO(3), avoiding gimbal lock and providing
+    smooth interpolation properties beneficial for motion generation.
+    
+    Changes from original:
+    - Added type hints for all methods and parameters
+    - Improved docstrings with detailed architectural explanations
+    - Modern Python formatting conventions
     
     Args:
         input_size: Input dimension.
@@ -261,16 +318,21 @@ class DecoderGRULie(DecoderGRU):
                 - output: Decoded output with Lie params, shape (batch, output_size).
                 - h_mid: Final hidden state of shape (batch, hidden_size).
         """
-        # Get base output
+        # Get base output from parent DecoderGRU
         hidden_output, h_mid = super().forward(inputs)
         
         # Split into root translation and Lie parameters
+        # [Action2Motion architecture] Root joint has no rotation constraints
         root_trans = hidden_output[..., :3]
         lie_hid = hidden_output[..., 3:]
         
         # Apply Lie parameterization
+        # [Action2Motion architecture] Two-stage tanh bounds Lie algebra to [-π, π]
+        # Stage 1: tanh bounds to [-1, 1]
         lie_hid = torch.tanh(lie_hid)
+        # Stage 2: Additional linear layer + tanh for expressiveness
         lie_out = self.output_lie(lie_hid)
+        # Final scaling to [-π, π] for valid rotation magnitudes
         lie_out = torch.tanh(lie_out) * self.PI
         
         # Concatenate root and Lie parameters
@@ -281,6 +343,12 @@ class DecoderGRULie(DecoderGRU):
 
 class GaussianMixtureHead(nn.Module):
     """Output head for Gaussian mixture parameters.
+    
+    NEW COMPONENT (not in Action2Motion)
+    This component was added to support SHAP-based explainability with
+    coalition analysis. Unlike the single Gaussian output in Action2Motion's
+    GaussianGRU, this head outputs a mixture of K Gaussians to better model
+    the uncertainty when features are masked.
     
     Produces mixture weights, means, and log variances for K Gaussian
     components in the latent space.
@@ -340,7 +408,14 @@ class GaussianMixtureHead(nn.Module):
 class MaskEmbedding(nn.Module):
     """Learned embedding for masked positions.
     
-    Replaces masked values (e.g., -1) with a learnable embedding.
+    NEW COMPONENT (not in Action2Motion)
+    This component was added to support SHAP-based coalition analysis where
+    subsets of input features are masked out. The learned embedding replaces
+    masked feature values, allowing the model to distinguish between "missing"
+    features (for SHAP) vs. zero-valued features (actual data).
+    
+    This approach is inspired by masked language modeling (e.g., BERT) but
+    adapted for continuous motion data with coalition-based feature masking.
     
     Args:
         embed_dim: Dimension of the embedding.
@@ -378,9 +453,23 @@ class MaskEmbedding(nn.Module):
 class MaskedGaussianGRU(nn.Module):
     """Masked recurrent encoder outputting Gaussian mixture.
     
-    Similar to GaussianGRU but:
-    1. Handles masked inputs using learned mask embeddings
-    2. Outputs Gaussian mixture distribution instead of single Gaussian
+    This encoder extends the Action2Motion GaussianGRU architecture with two
+    key modifications for SHAP-based explainability:
+    
+    1. Mask handling: Uses learned MaskEmbedding to replace masked features,
+       enabling coalition-based analysis where subsets of features are ablated.
+       
+    2. Mixture output: Outputs Gaussian mixture distribution (via GaussianMixtureHead)
+       instead of a single Gaussian. This better captures the increased uncertainty
+       and multimodality when features are masked.
+    
+    Architecture components:
+    - MaskEmbedding: Replaces masked positions with learned embeddings
+    - Embedding + GRU cells: Same as Action2Motion's GaussianGRU
+    - GaussianMixtureHead: Outputs K Gaussian components instead of single Gaussian
+    
+    This enables computing SHAP values by measuring how different feature
+    coalitions affect the model's latent representations.
     
     Args:
         input_size: Input dimension (pose + action + time).
@@ -529,13 +618,25 @@ class MaskedGaussianGRU(nn.Module):
 class LieVAE(nn.Module):
     """Lie VAE with recurrent architecture and sequential processing.
     
-    This model combines:
-    - prior_net: GaussianGRU (p(z|x_{<t}, a, t))
-    - posterior_net: GaussianGRU (q(z|x_t, a, t))
-    - decoder: DecoderGRULie (p(x_t|z, x_{<t}, a, t))
-    - masked_encoder: MaskedGaussianGRU (r(z|x_S, a, t))
+    NEW COMPONENT (not in Action2Motion)
+    This is the main VAE model that orchestrates all components. While it uses
+    the Action2Motion encoder/decoder architectures (GaussianGRU, DecoderGRULie),
+    it adds a new masked_encoder for SHAP-based explainability.
     
-    Training uses sequential timestep processing with teacher forcing.
+    Architecture:
+    From Action2Motion:
+    - prior_net: GaussianGRU encoding p(z|x_{<t}, a, t)
+    - posterior_net: GaussianGRU encoding q(z|x_t, a, t)  
+    - decoder: DecoderGRULie for p(x_t|z, x_{<t}, a, t)
+    
+    New for SHAP analysis:
+    - masked_encoder: MaskedGaussianGRU encoding r(z|x_S, a, t) where S is a
+      coalition (subset) of features. This enables computing SHAP values by
+      comparing model behavior with different feature subsets.
+    
+    The prior/posterior/decoder follow the Action2Motion training scheme with
+    sequential timestep processing and teacher forcing. The masked_encoder is
+    used only during SHAP computation, not during standard training.
     
     Args:
         pose_dim: Pose dimension (e.g., 54 for 18 joints * 3).
