@@ -1,0 +1,130 @@
+# Weights & Biases Hyperparameter Sweep Configuration
+# =====================================================
+# Lie VAE on Human3.6M with GGMotion Wrapper (SHAP Mode)
+#
+# This sweep tunes hyperparameters for Lie VAE trained on EXACT GGMotion
+# input sequences (10 frames, 22 joints) for SHAP perturbation analysis.
+#
+# Usage:
+#   1. Initialize sweep: wandb sweep train_configs/sweep_lie_vae_h36m_shap.yaml
+#   2. Run agent: wandb agent <sweep_id>
+#   3. Multi-agent: wandb agent <sweep_id> (run multiple in parallel)
+
+project: manifoldshap-lie-h36m-shap
+program: train/train_lie_vae.py
+method: bayes  # Bayesian optimization for efficient search
+metric:
+  name: val/mse
+  goal: minimize
+
+# Early termination for bad runs (save compute!)
+early_terminate:
+  type: hyperband
+  min_iter: 15  # At least 15 epochs before terminating
+  eta: 2
+  s: 3
+
+# Hyperparameter search space
+parameters:
+  # Fixed parameters
+  config:
+    value: train_configs/lie_vae_h36m_shap.yaml
+  
+  # Sweep parameters (override config values)
+  
+  # ============= Core Architecture =============
+  
+  # Learning rate - critical for convergence
+  lr:
+    distribution: log_uniform_values
+    min: 0.00005   # Lower than NTU (larger dataset)
+    max: 0.0005    # Upper bound
+  
+  # Latent dimension - representation capacity
+  latent_dim:
+    values: [20, 24, 30, 40, 48]  # Smaller skeleton than NTU (22 vs 25 joints)
+  
+  # Hidden dimension - GRU capacity
+  hidden_size:
+    values: [96, 128, 192, 256]
+  
+  # Number of Gaussian mixture components
+  num_components:
+    values: [1, 2, 3, 4]  # More components for complex perturbations
+  
+  # Decoder layers - reconstruction capacity
+  decoder_layers:
+    values: [1, 2, 3]
+  
+  # ============= Training Hyperparameters =============
+  
+  # Batch size (H36M has ~182k samples with sliding windows)
+  batch_size:
+    values: [64, 128, 256]  # Larger batches feasible with big dataset
+  
+  # KLD weight - balance reconstruction vs regularization
+  lambda_kld:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.1
+  
+  # Teacher forcing ratio - autoregressive training
+  tf_ratio:
+    distribution: uniform
+    min: 0.4
+    max: 0.8
+  
+  # Weight decay - regularization
+  weight_decay:
+    distribution: log_uniform_values
+    min: 0.000001
+    max: 0.0001
+  
+  # Skip probability - training stability
+  skip_prob:
+    values: [0.0, 0.05, 0.1]
+
+# Command line arguments
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb
+
+# Notes:
+# ------
+# Key considerations for H36M SHAP mode:
+#
+# 1. **Dataset**: 182,327 training samples (with sliding windows)
+#    - Much larger than NTU25 (~50k samples)
+#    - Can use larger batch sizes and more aggressive learning rates
+#
+# 2. **Input format**: (10, 66) - 10 frames, 22 joints × 3
+#    - Shorter sequences than NTU (10 vs 60 frames)
+#    - Smaller skeleton (22 vs 25 joints)
+#    - May need smaller latent_dim
+#
+# 3. **SHAP goal**: Model must learn smooth, realistic perturbations
+#    - lambda_kld is CRITICAL: too low → unrealistic perturbations
+#    - Too high → poor reconstruction → invalid SHAP analysis
+#    - Sweet spot typically around 0.01-0.05
+#
+# 4. **15 action classes**: More diverse motions than 3DPW
+#    - Walking, sitting, eating, etc.
+#    - Model needs capacity to capture all action types
+#
+# 5. **GGMotion correspondence**: 
+#    - wrapper[i] == ggmotion[i].input_seq (EXACT)
+#    - Reconstruction quality directly affects SHAP validity
+#
+# Expected performance:
+# - Target val/mse: < 0.01 (low error for valid SHAP)
+# - Training time: ~1-2 hours per epoch on A100 (1,424 batches/epoch)
+# - Look for: Low overfitting (val/mse ≈ train/mse)
+#
+# Hyperparameter priorities:
+# 1. lambda_kld - most important for SHAP quality
+# 2. latent_dim - capacity for 15 action classes
+# 3. hidden_size - sequence modeling capacity
+# 4. tf_ratio - generation quality

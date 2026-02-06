@@ -1,0 +1,151 @@
+# Weights & Biases Hyperparameter Sweep Configuration for Lie VAE
+# ==================================================================
+#
+# This configuration defines the hyperparameter search space for Lie VAE
+# trained on NTU-25 skeleton data. Use Bayesian optimization to efficiently
+# explore the hyperparameter space.
+#
+# Usage:
+#   1. Initialize sweep: wandb sweep train_configs/sweep_lie_vae.yaml
+#   2. Run agent: wandb agent <sweep_id>
+
+project: manifoldshap-lie-ntu25
+program: train/train_lie_vae_ddp.py  # Use DDP script for multi-GPU
+method: bayes  # Bayesian optimization for efficient search
+metric:
+  name: val/mse
+  goal: minimize
+
+# Early termination for bad runs
+early_terminate:
+  type: hyperband
+  min_iter: 10
+  eta: 2
+  s: 3
+
+# Hyperparameter search space
+parameters:
+  # Fixed parameters
+  config:
+    value: train_configs/lie_vae_ntu25.yaml
+  
+  # Sweep parameters (override config values via wandb)
+  
+  # ============= Core Architecture =============
+  
+  # Learning rate - log-uniform distribution
+  lr:
+    distribution: log_uniform_values
+    min: 0.0001
+    max: 0.001
+  
+  # Latent dimension - categorical choice
+  latent_dim:
+    values: [16, 24, 30, 40, 64]
+  
+  # Hidden dimension (GRU hidden size) - categorical choice
+  hidden_size:
+    values: [64, 128, 192, 256]
+  
+  # Number of Gaussian mixture components for masked encoder
+  num_components:
+    values: [1, 2, 4]
+  
+  # Decoder layers
+  decoder_layers:
+    values: [1, 2, 3]
+  
+  # ============= Training Hyperparameters =============
+  
+  # Batch size
+  batch_size:
+    values: [64, 128, 256]
+  
+  # KLD weight (lambda) - log-uniform distribution
+  lambda_kld:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.1
+  
+  # Teacher forcing ratio - uniform distribution
+  tf_ratio:
+    distribution: uniform
+    min: 0.3
+    max: 0.9
+  
+  # Weight decay - log-uniform distribution
+  weight_decay:
+    distribution: log_uniform_values
+    min: 0.000001
+    max: 0.0001
+  
+  # Skip probability (for stability)
+  skip_prob:
+    values: [0.0, 0.05, 0.1]
+
+# Fixed training parameters (multi-GPU setup)
+devices:
+  value: 8  # Use all 8 GPUs
+
+strategy:
+  value: ddp  # DDP strategy
+
+precision:
+  value: 16-mixed  # Mixed precision training
+
+# Command line arguments to pass to the training script
+command:
+  - ${env}
+  - python
+  - ${program}
+  - --config
+  - ${config}
+  - --devices
+  - ${devices}
+  - --strategy
+  - ${strategy}
+  - --precision
+  - ${precision}
+  - ${args}
+
+# Notes:
+# ------
+# Key hyperparameters for Lie VAE performance:
+#
+# 1. **latent_dim**: Controls representation capacity
+#    - Current baseline: 30
+#    - Larger values allow more expressive latent space
+#    - Too large may lead to overfitting
+#
+# 2. **hidden_size**: GRU capacity for sequential processing
+#    - Current baseline: 128
+#    - Affects both prior, posterior, and decoder networks
+#
+# 3. **lambda_kld**: Balance between reconstruction and regularization
+#    - Current baseline: 0.01
+#    - Lower values prioritize reconstruction (lower MSE)
+#    - Higher values enforce better latent space structure
+#
+# 4. **tf_ratio**: Teacher forcing ratio
+#    - Current baseline: 0.6
+#    - Higher values make training easier but may hurt generation
+#    - Lower values improve autoregressive capability
+#
+# 5. **batch_size**: Training stability and speed
+#    - Current baseline: 128
+#    - Larger batches more stable but use more memory
+#
+# 6. **num_components**: Masked encoder flexibility (for SHAP)
+#    - Current baseline: 2
+#    - More components allow more complex latent distributions
+#
+# Expected improvements:
+# - Fine-tuning lambda_kld should improve val/mse vs train/mse gap
+# - Optimizing latent_dim and hidden_size for capacity/speed trade-off
+# - Teacher forcing ratio affects autoregressive generation quality
+# - Decoder layers impact reconstruction quality
+#
+# Comparison to ST-GCN baseline (proud-sweep-5):
+# - Target: val/mse < 0.07436
+# - Current best run: val/mse ≈ 0.01-0.03 (much better!)
+# - Goal: Find hyperparameters that minimize overfitting

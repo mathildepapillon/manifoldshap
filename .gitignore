@@ -205,3 +205,15 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+.gitignore
+data/
+wandb/
+work_dir/
+!README.md
+*.md
+poetry.lock
+test_*
+manifoldshap/models/old_lie_vae.py
+scripts/
+tests/

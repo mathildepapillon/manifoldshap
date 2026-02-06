@@ -1,0 +1,100 @@
+# Weights & Biases Hyperparameter Sweep Configuration
+# =====================================================
+# Lie VAE on Human3.6M - Reconstruction Quality Focus
+#
+# This sweep emphasizes finding hyperparameters that balance:
+# 1. Low val/mse (excellent reconstruction)
+# 2. Higher lambda_kld (smooth, realistic perturbations for SHAP)
+# 3. Balanced encoder/decoder capacity
+#
+# Key insight: Previous sweep had lambda_kld too low (0.00231), causing
+# perturbations to inherit reconstruction artifacts. This sweep explores
+# higher KLD regularization while maintaining reconstruction quality.
+#
+# Usage:
+#   1. Initialize sweep: wandb sweep sweeps/sweep_lie_vae_h36m_reconstruction.yaml
+#   2. Launch 8 parallel agents: bash scripts/parallel_sweep.sh <sweep_id>
+
+project: manifoldshap-lie-h36m-shap
+program: train/train_lie_vae.py
+method: bayes  # Bayesian optimization for efficient search
+metric:
+  name: val/mse
+  goal: minimize
+
+# Early termination for bad runs (save compute!)
+early_terminate:
+  type: hyperband
+  min_iter: 20  # At least 20 epochs before terminating
+  eta: 2
+  s: 3
+
+# Hyperparameter search space
+parameters:
+  # Fixed parameters
+  config:
+    value: train_configs/lie_vae_h36m_shap.yaml
+  
+  # ============= Architecture Parameters =============
+  # Explore balanced encoder/decoder capacity
+  
+  # Latent dimension - representation capacity
+  latent_dim:
+    values: [32, 64, 128]
+  # Hidden dimension - GRU/encoder capacity
+  hidden_size:
+    values: [64, 128, 256] 
+  
+  # Decoder layers - reconstruction capacity
+  # CRITICAL: Balance with encoder capacity
+  decoder_layers:
+    values: [1, 2, 3]
+  
+  # Number of Gaussian mixture components
+  # More components → more flexible latent distribution
+  num_components:
+    values: [2, 4, 8]
+  
+  # ============= Training Hyperparameters =============
+  
+  # Learning rate - convergence speed
+  lr:
+    distribution: log_uniform_values
+    min: 0.00008   # Slightly lower for stability
+    max: 0.0008    # Slightly higher for faster convergence
+  
+  # KLD weight - CRITICAL PARAMETER
+  # Higher values → better latent regularization → smoother perturbations
+  # Lower values → better reconstruction but less regularized latents
+  lambda_kld:
+    distribution: log_uniform_values
+    min: 0.003     # Avoid very low values (current issue at 0.00231)
+    max: 0.08      # Upper bound to maintain reconstruction quality
+  
+  # Teacher forcing ratio - autoregressive training
+  tf_ratio:
+    distribution: uniform
+    min: 0.5       # Lower bound for more challenging training
+    max: 0.85      # Upper bound for stability
+  
+  # Batch size - throughput vs convergence tradeoff
+  batch_size:
+    values: [96, 128, 192, 256]  # More options than previous [64, 128, 256]
+  
+  # Weight decay - L2 regularization
+  weight_decay:
+    distribution: log_uniform_values
+    min: 0.00001   # Light regularization
+    max: 0.0002    # Expanded upper bound
+  
+  # Skip probability - training stability
+  skip_prob:
+    values: [0.0, 0.05, 0.1] 
+
+# Command line arguments
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb

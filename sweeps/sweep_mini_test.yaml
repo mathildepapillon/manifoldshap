@@ -1,0 +1,72 @@
+# Mini Test Sweep - Verify Single-Person Setup
+# =============================================
+# Quick test with 9 trials to verify:
+# 1. Single-person data loading works
+# 2. Model architecture handles M=1 correctly
+# 3. Parallel GPU setup is functional
+# 4. Early stopping and full training pipeline
+# 5. Variable num_gcn_layers (2, 3, 4)
+#
+# Total trials: 3 (latent_dim) × 3 (num_gcn_layers) = 9
+# Training: Full dataset (40K samples), max 50 epochs, early stop at 15 patience
+# Expected runtime: ~3-9 hours on 3 GPUs (~20-60 minutes per trial)
+#
+# Usage:
+#   wandb sweep configs/sweep_mini_test.yaml
+#   bash scripts/parallel_sweep.sh <SWEEP_ID> 3
+
+project: manifoldshap
+program: scripts/train_vae_ddp.py
+method: grid
+metric:
+  name: val/mse
+  goal: minimize
+
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb
+
+parameters:
+  config:
+    value: configs/vae_ntu60.yaml
+  
+  gpus:
+    value: 1
+  
+  strategy:
+    value: auto
+  
+  precision:
+    value: 16-mixed
+  
+  # Test 3 different model sizes (latent dimension)
+  latent_dim:
+    values: [8, 16, 32]
+  
+  hidden_dim:
+    value: 96
+  
+  # Test 3 different depths
+  num_gcn_layers:
+    values: [2, 3, 4]
+  
+  lr:
+    value: 0.001
+  
+  beta:
+    value: 0.5
+  
+  batch_size:
+    value: 32
+  
+  dropout:
+    value: 0.1
+  
+  weight_decay:
+    value: 0.0001
+  
+  num_components:
+    value: 2

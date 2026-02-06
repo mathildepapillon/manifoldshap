@@ -1,0 +1,47 @@
+# Test Sweep Configuration - Quick Validation
+# ==========================================
+# Small sweep with reduced settings for quick testing
+
+project: manifoldshap
+program: scripts/train_vae_ddp.py
+method: random  # Random search for quick testing
+metric:
+  name: val/mse
+  goal: minimize
+
+# Command interpreter - add flags that don't take arguments
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --debug
+  - --fast-dev-run
+  - --wandb
+
+# Fixed parameters
+parameters:
+  config:
+    value: configs/vae_ntu60.yaml
+  
+  gpus:
+    value: 2  # Use only 2 GPUs for testing
+  
+  strategy:
+    value: ddp
+  
+  precision:
+    value: 16-mixed
+  
+  # Sweep over just a few key parameters
+  lr:
+    values: [0.0005, 0.001, 0.002]
+  
+  beta:
+    values: [0.3, 0.5, 0.7]
+  
+  latent_dim:
+    values: [8, 16]
+  
+  batch_size:
+    values: [32, 64]

@@ -1,0 +1,81 @@
+# Lie VAE Configuration for CMU Mocap - SHAP Mode
+# ====================================================
+# Uses GGMotion wrapper for EXACT correspondence with GGMotion inputs
+# Trains on 10-frame input sequences for SHAP perturbation analysis
+
+# Model Architecture
+model:
+  type: lie_vae
+  input_size: 75           # 25 joints × 3 coordinates
+  latent_dim: 30
+  hidden_size: 128
+  num_actions: 8           # 8 CMU actions
+  prior_layers: 1
+  posterior_layers: 1
+  decoder_layers: 2
+  num_components: 2
+  use_lie: true
+  time_counter: true
+
+# Data Configuration - SHAP MODE
+data:
+  path: /home/papillon/code/manifoldshap/data/CMU
+  use_ggmotion_wrapper: true  # CRITICAL: Use GGMotion dataset directly
+  aug: true
+  
+  # GGMotion-specific parameters
+  ggmotion:
+    input_n: 10      # Input frames (what we perturb for SHAP)
+    output_n: 10     # Output frames
+    scale: 100       # GGMotion uses scale=100
+    sample_rate: 2   # Downsample rate
+    hop: -1
+
+# Training Configuration
+training:
+  epochs: 200
+  batch_size: 64           # Adjust based on CMU dataset size
+  val_batch_size: 64
+  lr: 0.0002
+  weight_decay: 0.00001
+  lambda_kld: 0.01         # KL divergence weight (posterior || prior)
+  lambda_kl_qr: 0.01       # KL regularization weight (encoder || masked_encoder)
+  kl_qr_mask_ratio: 0.3    # Masking ratio for KL regularization (30% masked)
+  use_kl_qr: true          # Enable KL regularization between encoder and masked encoder
+  tf_ratio: 0.6
+  skip_prob: 0.0
+  use_scheduler: false
+  device: 1
+  num_workers: 4
+
+# Validation Configuration
+validation:
+  split: test              # CMU has train/test splits
+
+# WandB Logging
+wandb:
+  enabled: true
+  project: manifoldshap-lie-cmu-shap
+  entity: null
+  name: lie_vae_cmu_shap_10frames
+  log_interval: 100
+  save_interval: 10
+
+# Output Configuration
+output:
+  work_dir: ./work_dir/lie_vae_cmu_shap
+  save_best: true
+  save_last: true
+  save_visualizations: true   # Enable visualization artifacts
+  num_viz_sequences: 5         # Number of samples to visualize
+  viz_frames: 10               # All 10 frames for SHAP sequences
+
+# SHAP MODE CONFIGURATION
+# ====================================================
+# Dataset info:
+dataset_info:
+  source: GGMotion CMU_Motion3D
+  actions: 8 classes
+  joints: 25 (filtered from 38)
+  fps: 60Hz downsampled to 30Hz
+  sequence_length: 10 frames

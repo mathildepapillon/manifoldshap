@@ -1,0 +1,81 @@
+# Lie VAE Configuration for NTU-RGBD VIBE Format
+# ==================================================
+# Based on action-to-motion hyperparameters from README.md
+
+# Model Architecture
+model:
+  type: lie_vae
+  input_size: 54           # 18 joints * 3 coordinates
+  latent_dim: 30           # Latent space dimension (z dimension)
+  hidden_size: 128         # GRU hidden dimension
+  num_actions: 13          # NTU action classes (subset)
+  prior_layers: 1          # Layers in prior GRU
+  posterior_layers: 1      # Layers in posterior GRU
+  decoder_layers: 2        # Layers in decoder GRU
+  num_components: 2        # Gaussian mixture components for masked encoder
+  use_lie: true            # Use Lie algebra parameterization
+  time_counter: true       # Use time counter in conditioning
+
+# Data Configuration
+data:
+  path: ./dataset/                    # Directory containing .pkl files
+  list_file: ntu_vibe_list.txt        # File listing all .pkl paths
+  motion_length: 60                   # Target sequence length
+  num_joints: 18                      # Number of joints in VIBE format
+  do_offset: true                     # Apply root offset normalization
+  extract_joints: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 24, 38]  # VIBE joint indices
+
+# Training Configuration
+training:
+  batch_size: 128          # Batch size (from README)
+  lr: 0.0002               # Learning rate (from README)
+  weight_decay: 0.00001    # Weight decay (from README)
+  lambda_kld: 0.01         # KL divergence weight for NTU-RGBD (from README)
+  tf_ratio: 0.6            # Teacher forcing ratio
+  skip_prob: 0.0           # Probability of skipping frame (set to 0)
+  iters: 50000             # Total training iterations (from README)
+  eval_every: 2000         # Evaluation frequency (from README)
+  save_every: 2000         # Checkpoint save frequency (from README)
+  save_latest: 50          # Save latest model frequency (from README)
+  print_every: 20          # Print progress frequency (from README)
+  device: 0                # GPU device ID (0, 1, 2, ...) or 'cpu'
+  num_workers: 2           # DataLoader workers
+
+# WandB Logging
+wandb:
+  enabled: true
+  project: manifoldshap-lie
+  entity: null             # Your wandb username/team (null for default)
+  name: null               # Run name (null for auto-generated)
+
+# Output Configuration
+output:
+  work_dir: ./work_dir/lie_vae_ntu_vibe
+  save_joints: true        # Save generated joint samples
+  joints_path: ./work_dir/lie_vae_ntu_vibe/joints
+
+# VIBE Skeleton Structure (for reference)
+skeleton:
+  kinematic_chain:
+    - [0, 12, 13, 14, 15]  # Right leg
+    - [0, 9, 10, 11, 16]   # Left leg
+    - [0, 1, 8, 17]        # Spine/head
+    - [1, 5, 6, 7]         # Right arm
+    - [1, 2, 3, 4]         # Left arm
+  
+  # Action labels (NTU-RGBD subset)
+  action_labels: [6, 7, 8, 9, 22, 23, 24, 38, 80, 93, 99, 100, 102]
+  action_names:
+    6: "pickup"
+    7: "throw"
+    8: "sitting down"
+    9: "standing up"
+    22: "cheer up"
+    23: "hand waving"
+    24: "kicking something"
+    38: "salute"
+    80: "squat down"
+    93: "shake fist"
+    99: "running on the spot"
+    100: "butt kicks"
+    102: "side kick"

@@ -1,0 +1,124 @@
+# Weights & Biases Hyperparameter Sweep Configuration
+# =====================================================
+# Lie VAE on CMU Mocap with GGMotion Wrapper (SHAP Mode)
+#
+# This sweep tunes hyperparameters for Lie VAE trained on EXACT GGMotion
+# input sequences (10 frames, 25 joints) for SHAP perturbation analysis.
+#
+# Usage:
+#   1. Initialize sweep: wandb sweep train_configs/sweep_lie_vae_cmu_shap.yaml
+#   2. Run agent: wandb agent <sweep_id>
+#   3. Multi-agent: wandb agent <sweep_id> (run multiple in parallel)
+
+project: manifoldshap-lie-cmu-shap
+program: train/train_lie_vae.py
+method: bayes  # Bayesian optimization
+metric:
+  name: val/mse
+  goal: minimize
+
+# Early termination for bad runs
+early_terminate:
+  type: hyperband
+  min_iter: 15
+  eta: 2
+  s: 3
+
+# Hyperparameter search space
+parameters:
+  # Fixed parameters
+  config:
+    value: train_configs/lie_vae_cmu_shap.yaml
+  
+  # Sweep parameters
+  
+  # ============= Core Architecture =============
+  
+  # Learning rate
+  lr:
+    distribution: log_uniform_values
+    min: 0.0001
+    max: 0.001
+  
+  # Latent dimension
+  latent_dim:
+    values: [24, 30, 40, 48]  # CMU has 25 joints (most complex skeleton)
+  
+  # Hidden dimension
+  hidden_size:
+    values: [96, 128, 192, 256]
+  
+  # Number of Gaussian mixture components
+  num_components:
+    values: [1, 2, 3, 4]
+  
+  # Decoder layers
+  decoder_layers:
+    values: [1, 2, 3]
+  
+  # ============= Training Hyperparameters =============
+  
+  # Batch size (CMU dataset size TBD - adjust based on actual data)
+  batch_size:
+    values: [32, 64, 128]
+  
+  # KLD weight
+  lambda_kld:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.1
+  
+  # Teacher forcing ratio
+  tf_ratio:
+    distribution: uniform
+    min: 0.4
+    max: 0.8
+  
+  # Weight decay
+  weight_decay:
+    distribution: log_uniform_values
+    min: 0.000001
+    max: 0.0001
+  
+  # Skip probability
+  skip_prob:
+    values: [0.0, 0.05, 0.1]
+
+# Command line arguments
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb
+
+# Notes:
+# ------
+# Key considerations for CMU SHAP mode:
+#
+# 1. **Dataset**: Size TBD (depends on CMU data available)
+#    - 8 action classes
+#    - High-quality motion capture (clean data like H36M)
+#
+# 2. **Input format**: (10, 75) - 10 frames, 25 joints × 3
+#    - LARGEST skeleton (25 joints)
+#    - Same short sequences (10 frames)
+#    - May need larger latent_dim than H36M
+#
+# 3. **Clean mocap data**: Similar to H36M
+#    - Well-structured motion
+#    - Lower lambda_kld than 3DPW
+#    - Similar range to H36M (0.01-0.05)
+#
+# 4. **SHAP goal**: Learn realistic perturbations for 8 action classes
+#    - Walking, running, jumping, etc.
+#    - Focus on smooth, physically plausible perturbations
+#
+# Expected performance:
+# - Target val/mse: < 0.01 (similar to H36M)
+# - Training time: TBD based on dataset size
+#
+# Hyperparameter priorities:
+# 1. latent_dim - need capacity for 25 joints
+# 2. lambda_kld - balance reconstruction vs smoothness
+# 3. hidden_size - sequence modeling

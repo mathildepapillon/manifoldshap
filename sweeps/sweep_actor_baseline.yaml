@@ -1,0 +1,64 @@
+# ACTOR-Inspired VAE Sweep - Baseline Exploration
+# =================================================
+# Explores parameter space around ACTOR-proven values
+# while preserving ManifoldSHAP's unique components
+
+program: scripts/train_vae_ddp.py
+method: bayes  # Bayesian optimization for efficient search
+metric:
+  name: val/loss
+  goal: minimize
+project: manifoldshap
+entity: null
+
+parameters:
+  # Fixed parameters
+  config:
+    value: configs/vae_ntu60.yaml
+  gpus:
+    value: 1
+
+  # Architecture parameters - explore around new baseline
+  latent_dim:
+    values: [64, 128, 256]  # Test capacity: baseline=128, ACTOR=256
+  
+  hidden_dim:
+    values: [96, 128, 160, 192]  # Explore around 128
+  
+  num_gcn_layers:
+    values: [3, 4, 5]  # ST-GCN specific
+  
+  dropout:
+    values: [0.0, 0.1, 0.2]  # Regularization
+  
+  # Training hyperparameters - around ACTOR values
+  lr:
+    values: [0.00005, 0.0001, 0.0002]  # ACTOR uses 0.0001
+  
+  beta:
+    distribution: log_uniform_values
+    min: 0.000001  # 1e-6
+    max: 0.0001    # 1e-4
+    # Explores 2 orders of magnitude around ACTOR's 1e-5
+  
+  batch_size:
+    values: [16, 20, 24, 32]  # Around ACTOR's 20
+  
+  weight_decay:
+    values: [0.0001, 0.001, 0.01]  # Include ACTOR's 0.01 (AdamW default)
+  
+  num_components:
+    value: 2  # Fixed for now (ManifoldSHAP specific)
+
+# Early stopping to save compute
+early_terminate:
+  type: hyperband
+  min_iter: 10
+  eta: 2
+
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb

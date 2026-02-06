@@ -1,0 +1,184 @@
+# Lie VAE Configuration for NTU-120 Dataset
+# ==========================================
+# Configuration for NTU RGB+D 120 skeleton data (25 joints, 120 action classes)
+
+# Model Architecture
+model:
+  type: lie_vae
+  input_size: 75           # 25 joints * 3 coordinates
+  latent_dim: 30           # Latent space dimension (z dimension)
+  hidden_size: 128         # GRU hidden dimension
+  num_actions: 120         # NTU120 has 120 action classes (vs 60 in NTU60)
+  prior_layers: 1          # Layers in prior GRU
+  posterior_layers: 1      # Layers in posterior GRU
+  decoder_layers: 2        # Layers in decoder GRU
+  num_components: 2        # Gaussian mixture components for masked encoder
+  use_lie: true            # Use Lie algebra parameterization
+  time_counter: true       # Use time counter in conditioning
+
+# Data Configuration
+data:
+  path: /home/papillon/code/Hyper-GCN/data/ntu120/NTU120_CSub.npz  # NTU120 Cross-Subject split
+  # Alternative: /home/papillon/code/Hyper-GCN/data/ntu120/NTU120_CSet.npz  # NTU120 Cross-Setup split
+  split: train
+  motion_length: 60                   # Target sequence length
+  num_joints: 25                      # Standard NTU skeleton (25 joints)
+  random_rot: true                    # Random rotation augmentation
+  p_interval: [0.5, 1.0]             # Temporal crop ratio
+  do_offset: true                     # Apply root offset normalization
+  debug: false                        # Use only 100 samples for debugging
+
+# Training Configuration
+training:
+  epochs: 200              # Total training epochs
+  batch_size: 128          # Batch size
+  val_batch_size: 128      # Validation batch size
+  lr: 0.0002               # Learning rate
+  weight_decay: 0.00001    # Weight decay
+  lambda_kld: 0.01         # KL divergence weight
+  tf_ratio: 0.6            # Teacher forcing ratio
+  skip_prob: 0.0           # Probability of skipping frame
+  use_scheduler: false     # Use cosine annealing LR scheduler
+  device: 0                # GPU device ID (0, 1, 2, ...) or 'cpu'
+  num_workers: 4           # DataLoader workers
+
+# Validation Configuration
+validation:
+  split: test               # Validation split
+
+# WandB Logging
+wandb:
+  enabled: true
+  project: manifoldshap-lie-ntu120
+  entity: null             # Your wandb username/team (null for default)
+  name: null               # Run name (null for auto-generated)
+  log_interval: 100        # Log batch metrics every N batches
+  save_interval: 10        # Save checkpoint every N epochs
+
+# Output Configuration
+output:
+  work_dir: ./work_dir/lie_vae_ntu120
+  save_best: true          # Save best model checkpoint
+  save_last: true          # Save last model checkpoint
+  save_visualizations: true  # Enable visualization generation
+  num_viz_sequences: 5       # Number of sequences to visualize
+  viz_frames: 10             # Number of frames per sequence to show
+
+# NTU-120 Skeleton Structure
+skeleton:
+  # NTU RGB+D 25 joints (Kinect V2)
+  joints:
+    0: "Spine base"
+    1: "Spine mid"
+    2: "Neck"
+    3: "Head"
+    4: "Left shoulder"
+    5: "Left elbow"
+    6: "Left wrist"
+    7: "Left hand"
+    8: "Right shoulder"
+    9: "Right elbow"
+    10: "Right wrist"
+    11: "Right hand"
+    12: "Left hip"
+    13: "Left knee"
+    14: "Left ankle"
+    15: "Left foot"
+    16: "Right hip"
+    17: "Right knee"
+    18: "Right ankle"
+    19: "Right foot"
+    20: "Spine"
+    21: "Left hand tip"
+    22: "Left thumb"
+    23: "Right hand tip"
+    24: "Right thumb"
+  
+  # Kinematic chain structure
+  kinematic_chain:
+    - [0, 1, 20, 2, 3]              # Spine to head
+    - [2, 4, 5, 6, 7, 21, 22]       # Left arm
+    - [2, 8, 9, 10, 11, 23, 24]     # Right arm
+    - [0, 12, 13, 14, 15]           # Left leg
+    - [0, 16, 17, 18, 19]           # Right leg
+  
+  # NTU120 action classes (120 actions total)
+  num_classes: 120
+  
+  # Actions 1-60 are the same as NTU60
+  # Actions 61-120 are additional actions in NTU120:
+  action_names_61_120:
+    61: "put on headphone"
+    62: "take off headphone"
+    63: "shoot at the basket"
+    64: "bounce ball"
+    65: "tennis bat swing"
+    66: "juggling table tennis balls"
+    67: "hush (quite)"
+    68: "flick hair"
+    69: "thumb up"
+    70: "thumb down"
+    71: "make ok sign"
+    72: "make victory sign"
+    73: "staple book"
+    74: "counting money"
+    75: "cutting nails"
+    76: "cutting paper (using scissors)"
+    77: "snapping fingers"
+    78: "open bottle"
+    79: "sniff (smell)"
+    80: "squat down"
+    81: "toss a coin"
+    82: "fold paper"
+    83: "ball up paper"
+    84: "play magic cube"
+    85: "apply cream on face"
+    86: "apply cream on hand back"
+    87: "put on bag"
+    88: "take off bag"
+    89: "put something into a bag"
+    90: "take something out of a bag"
+    91: "open a box"
+    92: "move heavy objects"
+    93: "shake fist"
+    94: "throw up cap/hat"
+    95: "hands up (both hands)"
+    96: "cross arms"
+    97: "arm circles"
+    98: "arm swings"
+    99: "running on the spot"
+    100: "butt kicks (kick backward)"
+    101: "cross toe touch"
+    102: "side kick"
+    103: "yawn"
+    104: "stretch oneself"
+    105: "blow nose"
+    106: "hit other person with something"
+    107: "wield knife towards other person"
+    108: "knock over other person (hit with body)"
+    109: "grab other person's stuff"
+    110: "shoot at other person with a gun"
+    111: "step on foot"
+    112: "high-five"
+    113: "cheers and drink"
+    114: "carry something with other person"
+    115: "take a photo of other person"
+    116: "follow other person"
+    117: "whisper in other person's ear"
+    118: "exchange things with other person"
+    119: "support somebody with hand"
+    120: "finger-guessing game (playing rock-paper-scissors)"
+
+# Dataset Information
+dataset_info:
+  name: "NTU RGB+D 120"
+  num_samples_train: ~100000  # Approximate, depends on train/test split
+  num_samples_test: ~50000    # Approximate, depends on train/test split
+  splits:
+    - "Cross-Subject (CSub): Training subjects {1,2,4,5,8,9,13,14,15,16,17,18,19,25,27,28,31,34,35,38,45,46,47,49,50,52,53,54,55,56,57,58,59,70,74,78,80,81,82,83,84,85,86,89,91,92,93,94,95,97,98,100,103}"
+    - "Cross-Setup (CSet): Training setups {even setup IDs}"
+  
+  differences_from_ntu60:
+    - "60 additional action classes (total 120)"
+    - "More samples per action"
+    - "Additional camera setups and subjects"

@@ -1,0 +1,65 @@
+# Aggressive Quality Sweep: Targeting 95%+ Reconstruction
+# ==========================================================
+# More aggressive architecture exploration
+# Goal: Break through the 0.074 plateau, achieve MSE < 0.005
+
+program: scripts/train_vae_ddp.py
+method: bayes
+metric:
+  name: val/mse
+  goal: minimize
+project: manifoldshap
+entity: null
+
+parameters:
+  config:
+    value: configs/vae_ntu60.yaml
+  gpus:
+    value: 1
+
+  # AGGRESSIVE: Significantly increase model capacity
+  latent_dim:
+    values: [384, 512, 768]  # Much larger latent space
+  
+  hidden_dim:
+    values: [192, 224, 256]  # Larger hidden dimensions
+  
+  num_gcn_layers:
+    values: [4, 5, 6]  # Deeper networks
+  
+  dropout:
+    values: [0.1, 0.15, 0.2]  # More regularization for larger models
+  
+  # Training: More aggressive learning
+  lr:
+    distribution: log_uniform_values
+    min: 0.0001     # 1e-4
+    max: 0.0003     # 3e-4
+    # Higher LR might help escape plateau
+  
+  beta:
+    distribution: log_uniform_values
+    min: 0.000005   # 5e-6 (even smaller)
+    max: 0.00005    # 5e-5
+    # Smaller beta = less KL penalty = more expressiveness
+  
+  batch_size:
+    values: [16, 20]  # Smaller batches for larger models
+  
+  weight_decay:
+    values: [0.0001, 0.0002]  # Stronger regularization
+  
+  num_components:
+    values: [2, 3]  # Try more mixture components
+
+early_terminate:
+  type: hyperband
+  min_iter: 25
+  eta: 2
+
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb
