@@ -1,0 +1,91 @@
+# Lie VAE Configuration for Human 3.6M - Time-conditioned Mask Embedding
+# =========================================================================
+# Identical to lie_vae_h36m_shap.yaml except:
+#   - model.use_time_mask: true   (MaskEmbedding receives t/(T-1) each step)
+#   - output.work_dir: ./work_dir/lie_vae_h36m_shap_time_mask
+#   - wandb.name: time_mask_embedding
+#
+# Purpose: ablation of time-conditioned mask token vs. the constant-token
+# baseline.  All other hyperparameters are pinned to the current best sweep
+# result so this is the only variable that differs.
+
+# Model Architecture
+model:
+  type: lie_vae
+  input_size: 66           # 22 joints × 3 coordinates (GGMotion filtered joints)
+  latent_dim: 30           # Latent space dimension
+  hidden_size: 256         # GRU hidden dimension (tuned from sweep)
+  num_actions: 15          # 15 H36M action classes
+  prior_layers: 1
+  posterior_layers: 1
+  decoder_layers: 1        # Tuned from sweep (was 2)
+  num_components: 3        # Tuned from sweep (was 2)
+  use_lie: true
+  time_counter: true
+  use_time_mask: true      # NEW: time-conditioned mask embedding
+
+# Data Configuration - SHAP MODE
+data:
+  path: /home/papillon/code/manifoldshap/data/h36m/h36m
+  use_ggmotion_wrapper: true  # CRITICAL: Use GGMotion dataset directly
+  aug: true                    # Temporal reversal augmentation (GGMotion's aug)
+  
+  # GGMotion-specific parameters
+  ggmotion:
+    input_n: 10      # Input frames (what we perturb for SHAP)
+    output_n: 10     # Output frames (GGMotion prediction target, not used by Lie VAE)
+    scale: 100       # GGMotion uses scale=100 (divide by 100) - manifoldshap uses 100, NOT 1000
+    sample_rate: 2   # Downsample 50Hz → 25Hz
+    hop: -1          # Graph hop parameter
+
+# Training Configuration
+training:
+  epochs: 200              # Total training epochs
+  batch_size: 128          # ~1,734 batches/epoch with sliding windows
+  val_batch_size: 128
+  lr: 0.000252731          # Learning rate (tuned from sweep)
+  weight_decay: 0.0000842  # Weight decay (tuned from sweep)
+  lambda_kld: 0.00231      # KL divergence weight (posterior || prior) - tuned from sweep
+  lambda_kl_qr: 0.001      # KL regularization weight (encoder || masked_encoder)
+  kl_qr_mask_ratio: 0.3    # Masking ratio for KL regularization (30% masked)
+  use_kl_qr: true          # Enable KL regularization between encoder and masked encoder
+  tf_ratio: 0.6            # Probability of using model prediction (autoregressive)
+  skip_prob: 0             # No frame skip
+  use_scheduler: false
+  device: 0
+  num_workers: 8
+
+# Validation Configuration
+validation:
+  split: test              # H36M test split
+
+# WandB Logging
+wandb:
+  enabled: true
+  project: manifoldshap-lie-h36m-shap
+  entity: null
+  name: time_mask_embedding
+  log_interval: 100
+  save_interval: 10
+
+# Output Configuration
+output:
+  work_dir: ./work_dir/lie_vae_h36m_shap_time_mask
+  save_best: true
+  save_last: true
+  save_periodic_checkpoints: false
+  save_visualizations: true
+  num_viz_sequences: 5
+  viz_frames: 10
+  show_masked_input: false
+
+# Dataset info
+dataset_info:
+  source: GGMotion H36motion3D
+  subjects_train: [1, 6, 7, 8, 9]
+  subjects_test: [5]
+  subjects_val: [11]
+  actions: 15 classes
+  joints: 22 (filtered from 32)
+  fps: 25 (downsampled from 50)
+  sequence_length: 10 frames (0.4s at 25Hz)

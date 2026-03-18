@@ -1,0 +1,78 @@
+# Lie VAE H36M SHAP - best run config (885k6h31) with work_dir on scratch
+# Generated from mathildepapillon/manifoldshap-lie-h36m-shap-v2/885k6h31
+
+# Model Architecture (from best run)
+model:
+  type: lie_vae
+  input_size: 66
+  latent_dim: 36
+  hidden_size: 160
+  num_actions: 15
+  prior_layers: 1
+  posterior_layers: 1
+  decoder_layers: 2
+  num_components: 5
+  use_lie: true
+  time_counter: true
+
+# Data Configuration - SHAP MODE
+data:
+  path: /home/papillon/code/manifoldshap/data/h36m/h36m
+  use_ggmotion_wrapper: true
+  aug: true
+  ggmotion:
+    input_n: 10
+    output_n: 10
+    scale: 100
+    sample_rate: 2
+    hop: -1
+
+# Training Configuration (from best run)
+training:
+  epochs: 200
+  batch_size: 128
+  val_batch_size: 128
+  lr: 0.0002057240307146605
+  weight_decay: 3.7508684162296e-05
+  lambda_kld: 0.0020221651181170043
+  lambda_kl_qr: 0.001
+  kl_qr_mask_ratio: 0.3
+  use_kl_qr: true
+  tf_ratio: 0.6175923213043539
+  skip_prob: 0.05
+  use_scheduler: false
+  device: 0
+  num_workers: 8
+
+# Validation
+validation:
+  split: test
+
+# WandB (same project as best run)
+wandb:
+  enabled: true
+  project: manifoldshap-lie-h36m-shap-v2
+  entity: null
+  log_interval: 100
+  save_interval: 10
+
+# Output on scratch - one checkpoint per run
+output:
+  work_dir: /scratch/papillon/manifoldshap/work_dir/lie_vae_h36m_shap
+  save_best: true
+  save_last: true
+  save_periodic_checkpoints: false
+  save_visualizations: true
+  num_viz_sequences: 5
+  viz_frames: 10
+  show_masked_input: false
+
+dataset_info:
+  source: GGMotion H36motion3D
+  subjects_train: [1, 6, 7, 8, 9]
+  subjects_test: [5]
+  subjects_val: [11]
+  actions: 15 classes
+  joints: 22 (filtered from 32)
+  fps: 25 (downsampled from 50)
+  sequence_length: 10 frames (0.4s at 25Hz)

@@ -7,7 +7,10 @@ from .lie_vae import (
     MaskedGaussianGRU,
     LieVAE,
 )
-from .lie_vae_lightning import LieVAELightningModule
+try:
+    from .lie_vae_lightning import LieVAELightningModule
+except ImportError:
+    LieVAELightningModule = None  # type: ignore[assignment,misc]
 
 __all__ = [
     "GaussianGRU",

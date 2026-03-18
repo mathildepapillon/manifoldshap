@@ -16,17 +16,19 @@ Usage:
 
 import argparse
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
 from collections import OrderedDict
-from typing import Tuple
+from typing import Tuple, Optional
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 import yaml
 from tqdm import tqdm
 import random
@@ -45,6 +47,7 @@ from manifoldshap.models.lie_vae import LieVAE
 from manifoldshap.visualization import (
     create_skeleton_figure,
     visualize_perturbations,
+    generate_validation_visualizations,
 )
 
 
@@ -162,7 +165,14 @@ def get_device(config: dict, device_override: int = None) -> torch.device:
     return device
 
 
-def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
+def create_dataloaders(
+    config: dict,
+    dataset_info: dict = None,
+    *,
+    distributed: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
+) -> tuple:
     """Create dataloaders for training and validation.
     
     Supports two modes:
@@ -173,9 +183,12 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
         config: Configuration dictionary
         dataset_info: Dataset-specific info from get_dataset_info()
                      (None when using GGMotion wrapper)
+        distributed: If True, use DistributedSampler for train and val.
+        rank: Rank of this process (for DistributedSampler).
+        world_size: Total number of processes (for DistributedSampler).
     
     Returns:
-        Tuple of (train_loader, val_loader)
+        Tuple of (train_loader, val_loader, train_sampler). train_sampler is None when not distributed.
     """
     data_config = config['data']
     train_config = config['training']
@@ -253,9 +266,10 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
             train_mean = train_dataset.mean if hasattr(train_dataset, 'mean') else None
             train_std = train_dataset.std if hasattr(train_dataset, 'std') else None
             
+            val_split = config.get('validation', {}).get('split', 'test')
             val_dataset = create_cmu_lie_dataset(
                 data_path=data_config['path'],
-                split='test',
+                split=val_split,
                 **ggmotion_config,
                 aug=False,
                 precomputed_mean=train_mean,
@@ -320,29 +334,58 @@ def create_dataloaders(config: dict, dataset_info: dict = None) -> tuple:
             **val_dataset_kwargs
         )
     
-    # Create dataloaders
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=train_config['batch_size'],
-        shuffle=True,
-        num_workers=train_config.get('num_workers', 4),
-        drop_last=True,
-        collate_fn=collate_fn,
-        pin_memory=True,
-    )
+    # Create dataloaders (with optional DistributedSampler for DDP)
+    train_sampler = None
+    if distributed:
+        train_sampler = DistributedSampler(
+            train_dataset, num_replicas=world_size, rank=rank, shuffle=True
+        )
+        val_sampler = DistributedSampler(
+            val_dataset, num_replicas=world_size, rank=rank, shuffle=False
+        )
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=train_config['batch_size'],
+            shuffle=False,
+            sampler=train_sampler,
+            num_workers=train_config.get('num_workers', 4),
+            drop_last=True,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
+        val_batch_size = train_config.get('val_batch_size', train_config['batch_size'])
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=val_batch_size,
+            shuffle=False,
+            sampler=val_sampler,
+            num_workers=train_config.get('num_workers', 4),
+            drop_last=False,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
+    else:
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=train_config['batch_size'],
+            shuffle=True,
+            num_workers=train_config.get('num_workers', 4),
+            drop_last=True,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
+        val_batch_size = train_config.get('val_batch_size', train_config['batch_size'])
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=val_batch_size,
+            shuffle=False,
+            num_workers=train_config.get('num_workers', 4),
+            drop_last=False,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
     
-    val_batch_size = train_config.get('val_batch_size', train_config['batch_size'])
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=val_batch_size,
-        shuffle=False,
-        num_workers=train_config.get('num_workers', 4),
-        drop_last=False,
-        collate_fn=collate_fn,
-        pin_memory=True,
-    )
-    
-    return train_loader, val_loader
+    return train_loader, val_loader, train_sampler
 
 
 def create_model(config: dict, device: torch.device) -> LieVAE:
@@ -363,6 +406,7 @@ def create_model(config: dict, device: torch.device) -> LieVAE:
         num_components=model_config.get('num_components', 2),
         use_lie=model_config.get('use_lie', True),
         time_counter=model_config.get('time_counter', True),
+        use_time_mask=model_config.get('use_time_mask', False),
     )
     
     return model.to(device)
@@ -387,17 +431,25 @@ def kl_criterion(
 
 
 def train_epoch(
-    model: LieVAE,
+    model,
     train_loader: DataLoader,
     optimizer: optim.Optimizer,
     config: dict,
     device: torch.device,
     epoch: int,
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+    dataset_type: str = 'h36m',
 ) -> dict:
     """Train for one epoch."""
     model.train()
+    # DDP wraps the module and does not forward custom methods (e.g. init_hidden)
+    model_for_methods = model.module if hasattr(model, 'module') else model
     train_config = config['training']
     model_config = config['model']
+    # Reproducible per-rank stochasticity (mask/tf) across epochs
+    random.seed(epoch * world_size + rank)
     
     epoch_mse = 0.0
     epoch_kld = 0.0
@@ -406,9 +458,9 @@ def train_epoch(
     num_batches = 0
     
     # Get scale factor for MPJPE conversion
-    scale = config['data']['ggmotion'].get('scale', 100)
+    scale = config.get('data', {}).get('ggmotion', {}).get('scale', 100)
     
-    pbar = tqdm(train_loader, desc=f'Epoch {epoch}')
+    pbar = tqdm(train_loader, desc=f'Epoch {epoch}', disable=(rank != 0))
     for batch_idx, batch in enumerate(pbar):
         data = batch['x'].to(device)  # (B, T, D)
         cate_one_hot = batch['y_onehot'].to(device)  # (B, num_actions)
@@ -424,14 +476,14 @@ def train_epoch(
         B, T, pose_dim = data.shape
         num_joints = pose_dim // 3  # For MPJPE calculation
         
-        # Initialize hidden states
-        model.init_hidden(num_samples=B)
+        # Initialize hidden states (use unwrapped module for custom methods under DDP)
+        model_for_methods.init_hidden(num_samples=B)
         
         # Initial prior is zero vector
         prior_vec = torch.zeros((B, pose_dim), device=device, requires_grad=False)
         
-        # Teacher forcing
-        teacher_force = random.random() < train_config.get('tf_ratio', 0.6)
+        # Next-step input: tf_ratio = probability of using model prediction (autoregressive), matching action-to-motion
+        use_model_pred = random.random() < train_config.get('tf_ratio', 0.6)
         
         # Loss accumulators
         mse_loss = 0.0
@@ -487,7 +539,7 @@ def train_epoch(
                     
                     # Get joints for body part
                     try:
-                        joints = get_body_part_joints(body_part, dataset='h36m')
+                        joints = get_body_part_joints(body_part, dataset=dataset_type)
                     except:
                         joints = []
                     
@@ -502,7 +554,7 @@ def train_epoch(
                 else:
                     # Spatial body part masking
                     try:
-                        joints = get_body_part_joints(strategy, dataset='h36m')
+                        joints = get_body_part_joints(strategy, dataset=dataset_type)
                     except:
                         joints = []
                     
@@ -516,119 +568,32 @@ def train_epoch(
             
             batch_masks = masks_list  # Store for use in timestep loop
         
-        # Recurrent forward pass
+        # Recurrent forward pass — the full per-timestep loop lives in LieVAE.forward()
+        outputs = model_for_methods.forward(
+            data, cate_one_hot,
+            batch_masks=batch_masks,
+            use_kl_qr=use_kl_qr,
+            use_model_pred=use_model_pred,
+            skip_prob=train_config.get('skip_prob', 0.0),
+        )
+
+        # Accumulate per-timestep reconstruction and KLD losses from outputs
         for t in range(T):
-            # Build condition vector
-            condition_vec = cate_one_hot
-            
-            if model_config.get('time_counter', True):
-                time_counter = t / (T - 1) if T > 1 else 0.0
-                time_counter_vec = torch.full((B, 1), time_counter, device=device, requires_grad=False)
-                condition_vec = torch.cat([cate_one_hot, time_counter_vec], dim=1)
-            
-            # Prior input: [prior_vec, condition]
-            h_prior = torch.cat([prior_vec, condition_vec], dim=1)
-            
-            # Posterior input: [ground_truth[t], condition]
-            h_posterior = torch.cat([data[:, t], condition_vec], dim=1)
-            
-            # Forward through networks
-            z_t, mu, logvar, _ = model.posterior_net(h_posterior)
-            _, mu_p, logvar_p, _ = model.prior_net(h_prior)
-            
-            # Decoder input: [prior_vec, condition, z_t]
-            h_decoder = torch.cat([h_prior, z_t], dim=1)
-            x_pred, _ = model.decoder(h_decoder)
-            
-            # Compute KL divergence between encoder and masked encoder (for regularization)
-            if use_kl_qr and batch_masks is not None:
-                from manifoldshap.losses.elbo import kl_gaussian_mixture
-                
-                # Apply per-sample masks to current timestep
-                x_t_masked_list = []
-                
-                for b in range(B):
-                    mask_info = batch_masks[b]
-                    
-                    # Get current frame for this sample
-                    x_t_sample = data[b, t]  # (D,)
-                    
-                    # Determine if this timestep should be masked (for temporal strategies)
-                    temporal_mask_active = True
-                    
-                    if isinstance(mask_info, tuple):
-                        if mask_info[0] == 'temporal':
-                            # Pure temporal masking
-                            strategy = mask_info[1]
-                            if strategy == 'first_third':
-                                temporal_mask_active = (t < T // 3)
-                            elif strategy == 'second_third':
-                                temporal_mask_active = (T // 3 <= t < 2 * T // 3)
-                            else:  # third_third
-                                temporal_mask_active = (t >= 2 * T // 3)
-                            # For temporal-only, keep all joints
-                            mask_sample = torch.ones(pose_dim // 3, dtype=torch.bool, device=device)
-                        
-                        elif mask_info[0] == 'spatiotemporal':
-                            # Spatiotemporal: (spatial_mask, temporal_half)
-                            spatial_mask = mask_info[1]
-                            temporal_half = mask_info[2]
-                            if temporal_half == 'first_half':
-                                temporal_mask_active = (t < T // 2)
-                            else:  # second_half
-                                temporal_mask_active = (t >= T // 2)
-                            mask_sample = spatial_mask
-                    else:
-                        # Spatial or random masking
-                        mask_sample = mask_info
-                    
-                    # Apply mask
-                    if temporal_mask_active:
-                        # Reshape and mask
-                        x_t_reshaped = x_t_sample.view(pose_dim // 3, 3)  # (V, 3)
-                        x_t_masked = x_t_reshaped.clone()
-                        x_t_masked[~mask_sample] = -1.0  # Mask out
-                        x_t_masked_flat = x_t_masked.reshape(pose_dim)  # (D,)
-                    else:
-                        # Temporal mask inactive - keep everything
-                        x_t_masked_flat = x_t_sample.clone()
-                    
-                    x_t_masked_list.append(x_t_masked_flat)
-                
-                # Stack back to batch
-                x_t_masked_batch = torch.stack(x_t_masked_list, dim=0)  # (B, D)
-                
-                # Forward through masked encoder
-                h_masked = torch.cat([x_t_masked_batch, condition_vec], dim=1)
-                weights_r, mus_r, logvars_r = model.masked_encoder(h_masked)
-                
-                # Compute KL divergence
-                kl_qr = kl_gaussian_mixture(
-                    mu, logvar,
-                    weights_r, mus_r, logvars_r,
-                    reduction='mean'
-                )
-                kl_qr_loss += kl_qr
-                kl_qr_cnt += 1
-            
-            # Skip with probability
-            is_skip = random.random() < train_config.get('skip_prob', 0.0)
-            
-            if not is_skip:
+            if not outputs['skips'][t]:
                 opt_step_cnt += 1
-                # Reconstruction loss
-                mse_loss += nn.functional.mse_loss(x_pred, data[:, t])
-                # KL divergence
-                kld_loss += kl_criterion(mu, logvar, mu_p, logvar_p, B)
-            
-            # Store reconstruction for MPJPE (always, even if skipped)
-            reconstructions.append(x_pred.detach())
-            
-            # Teacher forcing or autoregressive
-            if teacher_force:
-                prior_vec = data[:, t]
-            else:
-                prior_vec = x_pred
+                mse_loss += nn.functional.mse_loss(outputs['reconstructions'][t], data[:, t])
+                kld_loss += kl_criterion(
+                    outputs['mus'][t], outputs['logvars'][t],
+                    outputs['mu_ps'][t], outputs['logvar_ps'][t],
+                    B,
+                )
+
+        for kl_qr in outputs['kl_qr_list']:
+            kl_qr_loss += kl_qr
+            kl_qr_cnt += 1
+
+        # Detach reconstructions for MPJPE (no-grad metric; does not affect loss)
+        reconstructions = [r.detach() for r in outputs['reconstructions']]
         
         # Average losses
         if opt_step_cnt > 0:
@@ -693,99 +658,81 @@ def train_epoch(
 
 @torch.no_grad()
 def validate(
-    model: LieVAE,
+    model,
     val_loader: DataLoader,
     config: dict,
     device: torch.device,
+    *,
+    distributed: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> dict:
-    """Validate model."""
+    """Validate model. When distributed, all-reduces metrics across ranks."""
     model.eval()
+    # DDP wraps the module and does not forward custom methods (e.g. init_hidden)
+    model_for_methods = model.module if hasattr(model, 'module') else model
     train_config = config['training']
-    model_config = config['model']
     
-    val_mse = 0.0
-    val_kld = 0.0
-    val_loss = 0.0
-    val_mpjpe_mm = 0.0  # Add MPJPE tracking
+    val_mse_sum = 0.0
+    val_kld_sum = 0.0
+    val_loss_sum = 0.0
+    val_mpjpe_sum = 0.0
     num_batches = 0
     
     # Get scale factor for MPJPE conversion
-    scale = config['data']['ggmotion'].get('scale', 100)
+    scale = config.get('data', {}).get('ggmotion', {}).get('scale', 100)
     
-    for batch in tqdm(val_loader, desc='Validation'):
+    for batch in tqdm(val_loader, desc='Validation', disable=(rank != 0)):
         data = batch['x'].to(device)
         cate_one_hot = batch['y_onehot'].to(device)
         
         B, T, pose_dim = data.shape
         num_joints = pose_dim // 3
         
-        model.init_hidden(num_samples=B)
-        prior_vec = torch.zeros((B, pose_dim), device=device, requires_grad=False)
-        
+        model_for_methods.init_hidden(num_samples=B)
+
         mse_loss = 0.0
         kld_loss = 0.0
         kl_qr_loss = 0.0
         opt_step_cnt = 0
         kl_qr_cnt = 0
-        
-        # Accumulate reconstructions for MPJPE computation
-        reconstructions = []
-        
+
+        # Pre-generate per-sample random joint masks for the KL-QR monitoring
+        # branch. Each sample receives a fixed mask for all timesteps, which
+        # mirrors the training strategy format accepted by LieVAE.forward().
+        use_kl_qr = train_config.get('use_kl_qr', True)
+        batch_masks_val = None
+        if use_kl_qr:
+            kl_qr_mask_ratio = train_config.get('kl_qr_mask_ratio', 0.3)
+            batch_masks_val = [
+                torch.rand(pose_dim // 3, device=device) > kl_qr_mask_ratio
+                for _ in range(B)
+            ]
+
+        # Recurrent forward pass — always autoregressive, no frame skipping.
+        outputs = model_for_methods.forward(
+            data, cate_one_hot,
+            batch_masks=batch_masks_val,
+            use_kl_qr=use_kl_qr,
+            use_model_pred=True,
+            skip_prob=0.0,
+        )
+
+        # Accumulate per-timestep losses (validation has no skips)
         for t in range(T):
-            condition_vec = cate_one_hot
-            
-            if model_config.get('time_counter', True):
-                time_counter = t / (T - 1) if T > 1 else 0.0
-                time_counter_vec = torch.full((B, 1), time_counter, device=device, requires_grad=False)
-                condition_vec = torch.cat([cate_one_hot, time_counter_vec], dim=1)
-            
-            h_prior = torch.cat([prior_vec, condition_vec], dim=1)
-            h_posterior = torch.cat([data[:, t], condition_vec], dim=1)
-            
-            z_t, mu, logvar, _ = model.posterior_net(h_posterior)
-            _, mu_p, logvar_p, _ = model.prior_net(h_prior)
-            
-            h_decoder = torch.cat([h_prior, z_t], dim=1)
-            x_pred, _ = model.decoder(h_decoder)
-            
-            # Compute KL divergence between encoder and masked encoder (for monitoring)
-            use_kl_qr = train_config.get('use_kl_qr', True)
-            if use_kl_qr:
-                from manifoldshap.losses.elbo import kl_gaussian_mixture
-                
-                # Create random mask for this timestep
-                kl_qr_mask_ratio = train_config.get('kl_qr_mask_ratio', 0.3)
-                mask = torch.rand(B, 1, pose_dim // 3, 1, device=device) > kl_qr_mask_ratio
-                mask = mask.expand(B, 1, pose_dim // 3, 1)  # (B, 1, V, 1)
-                
-                # Apply mask to current frame
-                x_t_reshaped = data[:, t].view(B, pose_dim // 3, 3).unsqueeze(1).permute(0, 3, 1, 2).unsqueeze(-1)  # (B, 3, 1, V, 1)
-                x_t_masked_reshaped = x_t_reshaped.clone()
-                mask_expanded = mask.unsqueeze(1).expand_as(x_t_masked_reshaped)
-                x_t_masked_reshaped[~mask_expanded] = -1.0
-                x_t_masked = x_t_masked_reshaped.permute(0, 2, 3, 1, 4).reshape(B, pose_dim)  # (B, D)
-                
-                # Forward through masked encoder
-                h_masked = torch.cat([x_t_masked, condition_vec], dim=1)
-                weights_r, mus_r, logvars_r = model.masked_encoder(h_masked)
-                
-                # Compute KL divergence
-                kl_qr = kl_gaussian_mixture(
-                    mu, logvar,
-                    weights_r, mus_r, logvars_r,
-                    reduction='mean'
-                )
-                kl_qr_loss += kl_qr
-                kl_qr_cnt += 1
-            
             opt_step_cnt += 1
-            mse_loss += nn.functional.mse_loss(x_pred, data[:, t])
-            kld_loss += kl_criterion(mu, logvar, mu_p, logvar_p, B)
-            
-            # Store reconstruction for MPJPE
-            reconstructions.append(x_pred)
-            
-            prior_vec = x_pred  # Always autoregressive for validation
+            mse_loss += nn.functional.mse_loss(outputs['reconstructions'][t], data[:, t])
+            kld_loss += kl_criterion(
+                outputs['mus'][t], outputs['logvars'][t],
+                outputs['mu_ps'][t], outputs['logvar_ps'][t],
+                B,
+            )
+
+        for kl_qr in outputs['kl_qr_list']:
+            kl_qr_loss += kl_qr
+            kl_qr_cnt += 1
+
+        reconstructions = outputs['reconstructions']
         
         if opt_step_cnt > 0:
             mse_loss = mse_loss / opt_step_cnt
@@ -802,9 +749,9 @@ def validate(
             lambda_kl_qr = train_config.get('lambda_kl_qr', 0.01)
             total_loss = total_loss + lambda_kl_qr * kl_qr_loss
         
-        val_mse += mse_loss.item()
-        val_kld += kld_loss.item()
-        val_loss += total_loss.item()
+        val_mse_sum += mse_loss.item()
+        val_kld_sum += kld_loss.item()
+        val_loss_sum += total_loss.item()
         
         # Compute MPJPE for this batch (in mm)
         recon_tensor = torch.stack(reconstructions, dim=1)  # (B, T, D)
@@ -812,15 +759,43 @@ def validate(
         recon_reshaped = recon_tensor.view(B, T, num_joints, 3)
         errors_per_joint = torch.norm(data_reshaped - recon_reshaped, dim=-1)  # (B, T, num_joints)
         mpjpe_batch = errors_per_joint.mean().item() * scale  # Convert to mm
-        val_mpjpe_mm += mpjpe_batch
+        val_mpjpe_sum += mpjpe_batch
         
         num_batches += 1
     
+    if distributed and world_size > 1:
+        # All-reduce sums and count so all ranks get global average
+        dtype = torch.float64
+        for tname, val in (
+            ('loss_sum', val_loss_sum),
+            ('mse_sum', val_mse_sum),
+            ('kld_sum', val_kld_sum),
+            ('mpjpe_sum', val_mpjpe_sum),
+            ('count', float(num_batches)),
+        ):
+            t = torch.tensor([val], dtype=dtype, device=device)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM)
+            if tname == 'count':
+                num_batches = int(t.item())
+            elif tname == 'loss_sum':
+                val_loss_sum = t.item()
+            elif tname == 'mse_sum':
+                val_mse_sum = t.item()
+            elif tname == 'kld_sum':
+                val_kld_sum = t.item()
+            else:
+                val_mpjpe_sum = t.item()
+        if num_batches == 0:
+            num_batches = 1
+    else:
+        if num_batches == 0:
+            num_batches = 1
+    
     return {
-        'loss': val_loss / num_batches,
-        'mse': val_mse / num_batches,
-        'kld': val_kld / num_batches,
-        'mpjpe_mm': val_mpjpe_mm / num_batches,  # Average MPJPE in mm
+        'loss': val_loss_sum / num_batches,
+        'mse': val_mse_sum / num_batches,
+        'kld': val_kld_sum / num_batches,
+        'mpjpe_mm': val_mpjpe_sum / num_batches,  # Average MPJPE in mm
     }
 
 
@@ -843,213 +818,64 @@ def generate_reconstructions(
         Both have shape (B, T, D).
     """
     model.eval()
-    
+
     with torch.no_grad():
         data = batch['x'].to(device)  # (B, T, D)
         cate_one_hot = batch['y_onehot'].to(device)  # (B, num_classes)
-        
+
         B, T, pose_dim = data.shape
         model.init_hidden(num_samples=B)
-        
-        reconstructions = []
-        prior_vec = torch.zeros((B, pose_dim), device=device, requires_grad=False)
-        
-        for t in range(T):
-            # Build condition vector
-            condition_vec = cate_one_hot
-            if config['model'].get('time_counter', True):
-                time_counter = t / (T - 1) if T > 1 else 0.0
-                time_counter_vec = torch.full((B, 1), time_counter, device=device, requires_grad=False)
-                condition_vec = torch.cat([cate_one_hot, time_counter_vec], dim=1)
-            
-            # Posterior pass (use real data for encoding)
-            h_posterior = torch.cat([data[:, t], condition_vec], dim=1)
-            z_t, mu, logvar, _ = model.posterior_net(h_posterior)
-            
-            # Decode
-            h_prior = torch.cat([prior_vec, condition_vec], dim=1)
-            h_decoder = torch.cat([h_prior, z_t], dim=1)
-            x_pred, _ = model.decoder(h_decoder)
-            
-            reconstructions.append(x_pred)
-            
-            # Use teacher-forced mode: ground truth as prior for next timestep
-            # This prevents error accumulation and shows true VAE reconstruction quality (12.76mm)
-            if t < T - 1:
-                prior_vec = data[:, t]  # Use ground truth (teacher-forced)
-            # Note: For last frame, prior_vec doesn't matter as loop ends
-        
-        recon_tensor = torch.stack(reconstructions, dim=1)  # (B, T, D)
-    
+
+        # Teacher-forced reconstruction: ground-truth frames are fed back as
+        # prior context at each step (use_model_pred=False). This prevents
+        # error accumulation and reflects true VAE reconstruction quality.
+        outputs = model.forward(data, cate_one_hot, use_model_pred=False)
+        recon_tensor = torch.stack(outputs['reconstructions'], dim=1)  # (B, T, D)
+
     # Convert to numpy
     input_np = data.cpu().numpy()
     recon_np = recon_tensor.cpu().numpy()
-    
+
     return input_np, recon_np
-
-
-def generate_validation_visualizations(
-    model: nn.Module,
-    val_loader: DataLoader,
-    config: dict,
-    device: torch.device,
-    epoch: int,
-    dataset_type: str,
-) -> None:
-    """Generate and save validation perturbation visualizations using modular utils.
-    
-    Uses the reusable visualization functions from manifoldshap.visualization
-    to generate perturbation visualizations during training.
-    
-    Args:
-        model: The Lie VAE model.
-        val_loader: Validation data loader.
-        config: Configuration dictionary.
-        device: Torch device.
-        epoch: Current epoch number.
-        dataset_type: Dataset type ('h36m', '3dpw', 'cmu', 'ntu25', 'ntu120').
-    """
-    import matplotlib
-    matplotlib.use('Agg')  # Use non-interactive backend
-    import wandb
-    import random
-    
-    output_config = config.get('output', {})
-    
-    # Check if visualization is enabled
-    if not output_config.get('save_visualizations', True):
-        return
-    
-    num_frames = output_config.get('viz_frames', 10)
-    show_masked_input = output_config.get('show_masked_input', False)
-    work_dir = Path(output_config.get('work_dir', './work_dir'))
-    
-    # Create output directory
-    viz_dir = work_dir / 'visualizations' / f'epoch_{epoch:03d}'
-    viz_dir.mkdir(parents=True, exist_ok=True)
-    
-    print(f"\nGenerating 2 validation visualizations...")
-    
-    model.eval()
-    
-    # Collect validation batches and organize by action
-    val_batches = list(val_loader)
-    num_batches = len(val_batches)
-    
-    if num_batches == 0:
-        print("Warning: No validation batches available")
-        return
-    
-    # Group batches by their most common action (to get diverse actions)
-    print("Organizing batches by action for diversity...")
-    action_to_batch_indices = {}
-    for batch_idx, batch in enumerate(val_batches):
-        # Get most common action in this batch
-        actions = batch['y'].cpu().numpy()
-        most_common_action = int(np.bincount(actions).argmax())
-        
-        if most_common_action not in action_to_batch_indices:
-            action_to_batch_indices[most_common_action] = []
-        action_to_batch_indices[most_common_action].append(batch_idx)
-    
-    # Sample 2 batches from different actions
-    sample_batch_indices = []
-    for action_id in sorted(action_to_batch_indices.keys()):
-        if len(sample_batch_indices) >= 2:  # Only need 2 sequences
-            break
-        # Pick a random batch from this action
-        batch_idx = random.choice(action_to_batch_indices[action_id])
-        sample_batch_indices.append(batch_idx)
-    
-    print(f"Selected {len(sample_batch_indices)} batches from different actions: {sample_batch_indices}")
-    
-    wandb_images = []
-    
-    # Define perturbations to generate
-    perturbation_types = ['right_arm', 'upper_body', 'lower_body']
-    
-    for i, batch_idx in enumerate(sample_batch_indices):
-        batch = val_batches[batch_idx]
-        
-        # Get sequence
-        x = batch['x'][0]  # (T, D)
-        y = batch['y'][0].item()  # scalar
-        
-        # Get action label if available
-        action_label = None
-        if dataset_type in ['h36m', 'cmu', '3dpw']:
-            action_label = f"Action {y}"
-        elif dataset_type in ['ntu25', 'ntu120']:
-            try:
-                from manifoldshap.visualization import get_action_name
-                action_label = get_action_name(y)
-            except:
-                action_label = f"Action {y}"
-        
-        # Generate visualization using modular function
-        save_path = viz_dir / f'sample_{i:02d}_perturbations.png'
-        
-        try:
-            visualize_perturbations(
-                model=model,
-                x=x,
-                y=y,
-                perturbations=perturbation_types,
-                output_path=save_path,
-                dataset_type=dataset_type,
-                device=device,
-                show_masked_input=show_masked_input,
-                num_frames=num_frames,
-            )
-            
-            # Add to WandB images
-            if wandb.run is not None:
-                wandb_images.append(wandb.Image(str(save_path), caption=f"Sample {i} - {action_label}"))
-        
-        except Exception as e:
-            print(f"Warning: Failed to generate visualization for sample {i}: {e}")
-            import traceback
-            traceback.print_exc()
-            continue
-    
-    # Log all images to WandB
-    if wandb.run is not None and wandb_images:
-        wandb.log({"val/perturbations": wandb_images}, step=epoch)
-    
-    print(f"✓ Saved {len(wandb_images)} visualizations to {viz_dir}")
-    model.train()
 
 
 def main():
     parser = argparse.ArgumentParser(description='Train Lie VAE (Universal)')
     parser.add_argument('--config', type=str, required=True, help='Path to config file')
     parser.add_argument('--device', type=int, default=None, help='GPU device ID (overrides config)')
+    parser.add_argument('--devices', type=int, default=None, help='Number of GPUs for DDP; if >1 and not under torchrun, spawns torchrun and exits')
+    parser.add_argument('--device-ids', type=str, default=None, help='Comma-separated GPU IDs to use (e.g. 1,2). Sets CUDA_VISIBLE_DEVICES when using --devices.')
     parser.add_argument('--resume', type=str, default=None, help='Resume from checkpoint')
     parser.add_argument('--no-wandb', action='store_true', help='Disable wandb logging')
     parser.add_argument('--wandb', action='store_true', help='Enable wandb logging (for sweeps)')
     
     # Sweep hyperparameters (override config values)
+    parser.add_argument('--epochs', type=int, default=None, help='Override training.epochs from config')
     parser.add_argument('--lr', type=float, default=None, help='Learning rate')
     parser.add_argument('--batch_size', type=int, default=None, help='Batch size')
     parser.add_argument('--latent_dim', type=int, default=None, help='Latent dimension')
     parser.add_argument('--hidden_size', type=int, default=None, help='Hidden size')
     parser.add_argument('--lambda_kld', type=float, default=None, help='KL divergence weight')
-    parser.add_argument('--tf_ratio', type=float, default=None, help='Teacher forcing ratio')
+    parser.add_argument('--tf_ratio', type=float, default=None, help='Probability of using model prediction (autoregressive), match action-to-motion')
     parser.add_argument('--weight_decay', type=float, default=None, help='Weight decay')
-    parser.add_argument('--skip_prob', type=float, default=None, help='Skip probability')
+    parser.add_argument('--skip_prob', type=float, default=None, help='Probability of skipping frame for loss (0 = no skip)')
     parser.add_argument('--num_components', type=int, default=None, help='Number of Gaussian components')
     parser.add_argument('--decoder_layers', type=int, default=None, help='Number of decoder layers')
     parser.add_argument('--posterior_layers', type=int, default=None, help='Number of posterior network layers')
     parser.add_argument('--prior_layers', type=int, default=None, help='Number of prior network layers')
     parser.add_argument('--time_counter', type=lambda x: str(x).lower() == 'true', default=None, help='Use time counter (True/False)')
     parser.add_argument('--use_lie', type=lambda x: str(x).lower() == 'true', default=None, help='Use Lie parameterization (True/False)')
+    parser.add_argument('--use_time_mask', type=lambda x: str(x).lower() == 'true', default=None, help='Use time-conditioned mask embedding (True/False)')
+    parser.add_argument('--lambda_kl_qr', type=float, default=None, help='KL regularization weight (encoder || masked_encoder)')
     
     args = parser.parse_args()
     
     # Load config
     config = load_config(args.config)
     
-    # Override config with sweep parameters if provided
+    # Override config with CLI parameters if provided
+    if args.epochs is not None:
+        config['training']['epochs'] = args.epochs
     if args.lr is not None:
         config['training']['lr'] = args.lr
     if args.batch_size is not None:
@@ -1078,12 +904,29 @@ def main():
         config['model']['time_counter'] = args.time_counter
     if args.use_lie is not None:
         config['model']['use_lie'] = args.use_lie
+    if args.use_time_mask is not None:
+        config['model']['use_time_mask'] = args.use_time_mask
+    if args.lambda_kl_qr is not None:
+        config['training']['lambda_kl_qr'] = args.lambda_kl_qr
     
     # Handle wandb flag (for sweeps)
     if args.wandb:
         if 'wandb' not in config:
             config['wandb'] = {}
         config['wandb']['enabled'] = True
+    
+    # Convenience launcher: --devices N spawns torchrun when not already distributed
+    if args.devices is not None and args.devices > 1 and 'RANK' not in os.environ:
+        env = os.environ.copy()
+        if getattr(args, 'device_ids', None):
+            env['CUDA_VISIBLE_DEVICES'] = args.device_ids.strip()
+        # torchrun expects: torchrun [options] script_path [script_args]; script path must come before our args
+        script_path = Path(__file__).resolve().as_posix()
+        result = subprocess.run(
+            [sys.executable, '-m', 'torch.distributed.run', '--nproc_per_node', str(args.devices), script_path] + sys.argv[1:],
+            env=env,
+        )
+        sys.exit(result.returncode)
     
     # Detect dataset type
     dataset_type = detect_dataset_type(config)
@@ -1110,25 +953,75 @@ def main():
         print(f"Dataset: {dataset_info['name']} (type: {dataset_type})")
         print(f"{'='*60}\n")
     
-    # Setup
-    device = get_device(config, args.device)
+    # Distributed detection and setup
+    distributed = (
+        torch.distributed.is_available()
+        and 'RANK' in os.environ
+        and 'WORLD_SIZE' in os.environ
+    )
+    rank = 0
+    world_size = 1
+    local_rank = 0
+    train_sampler = None
+    if distributed:
+        rank = int(os.environ['RANK'])
+        world_size = int(os.environ['WORLD_SIZE'])
+        local_rank = int(os.environ.get('LOCAL_RANK', rank))
+        torch.distributed.init_process_group(backend='nccl')
+        device = torch.device(f'cuda:{local_rank}')
+        if rank == 0:
+            print(f"Distributed: rank={rank}, world_size={world_size}, device={device}")
+    else:
+        device = get_device(config, args.device)
     
     # Create output directory
     output_dir = Path(config['output']['work_dir'])
     output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_dir = output_dir / 'checkpoints'
     checkpoint_dir.mkdir(exist_ok=True)
-    
+    # One checkpoint per run: start with a clean dir unless resuming (rank 0 only, then barrier)
+    # The dataset-named best checkpoint (e.g. best_checkpoint_h36m.pth) is preserved across runs
+    # so that sweep agents can compete for the global best without wiping each other's results.
+    global_best_name = f'best_checkpoint_{dataset_type}.pth'
+    if not getattr(args, 'resume', None) and (not distributed or rank == 0):
+        for p in checkpoint_dir.glob('*.pth'):
+            if p.name == global_best_name:
+                continue  # Preserve dataset-specific best across sweep runs
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        for p in checkpoint_dir.glob('*.ckpt'):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    if distributed:
+        torch.distributed.barrier()
+
     # Create dataloaders
-    print("Creating dataloaders...")
-    train_loader, val_loader = create_dataloaders(config, dataset_info)
-    print(f"Train batches: {len(train_loader)}")
-    print(f"Val batches: {len(val_loader)}")
+    if rank == 0:
+        print("Creating dataloaders...")
+    train_loader, val_loader, train_sampler = create_dataloaders(
+        config, dataset_info,
+        distributed=distributed, rank=rank, world_size=world_size,
+    )
+    if rank == 0:
+        print(f"Train batches: {len(train_loader)}")
+        print(f"Val batches: {len(val_loader)}")
     
     # Create model
-    print("Creating model...")
+    if rank == 0:
+        print("Creating model...")
     model = create_model(config, device)
-    print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+    if distributed:
+        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank])
+    if rank == 0:
+        model_for_count = model.module if distributed else model
+        print(f"Model parameters: {sum(p.numel() for p in model_for_count.parameters()):,}")
+    
+    # Unwrapped model for checkpoint save and viz (DDP wraps the module)
+    model_for_save = model.module if distributed else model
     
     # Create optimizer
     optimizer = optim.Adam(
@@ -1137,31 +1030,42 @@ def main():
         weight_decay=config['training'].get('weight_decay', 0.00001),
     )
     
-    # Initialize wandb
-    if not args.no_wandb and config.get('wandb', {}).get('enabled', False):
+    # Initialize wandb (rank 0 only)
+    if rank == 0 and not args.no_wandb and config.get('wandb', {}).get('enabled', False):
         wandb.init(
             project=config['wandb'].get('project', 'manifoldshap-lie'),
             entity=config['wandb'].get('entity'),
             name=config['wandb'].get('name'),
             config=config,
         )
-        wandb.watch(model, log='all', log_freq=100)
+        wandb.watch(model_for_save, log='all', log_freq=100)
     
     # Training loop
     best_val_loss = float('inf')
     start_epoch = 1
     
     for epoch in range(start_epoch, config['training']['epochs'] + 1):
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
         # Train
-        train_metrics = train_epoch(model, train_loader, optimizer, config, device, epoch)
-        print(f"\nEpoch {epoch} Train - Loss: {train_metrics['loss']:.4f}, MSE: {train_metrics['mse']:.4f}, KLD: {train_metrics['kld']:.4f}, MPJPE: {train_metrics['mpjpe_mm']:.2f}mm")
+        train_metrics = train_epoch(
+            model, train_loader, optimizer, config, device, epoch,
+            rank=rank, world_size=world_size,
+            dataset_type=dataset_type,
+        )
+        if rank == 0:
+            print(f"\nEpoch {epoch} Train - Loss: {train_metrics['loss']:.4f}, MSE: {train_metrics['mse']:.4f}, KLD: {train_metrics['kld']:.4f}, MPJPE: {train_metrics['mpjpe_mm']:.2f}mm")
         
         # Validate
-        val_metrics = validate(model, val_loader, config, device)
-        print(f"Epoch {epoch} Val   - Loss: {val_metrics['loss']:.4f}, MSE: {val_metrics['mse']:.4f}, KLD: {val_metrics['kld']:.4f}, MPJPE: {val_metrics['mpjpe_mm']:.2f}mm")
+        val_metrics = validate(model, val_loader, config, device, distributed=distributed, rank=rank, world_size=world_size)
+        if rank == 0:
+            print(f"Epoch {epoch} Val   - Loss: {val_metrics['loss']:.4f}, MSE: {val_metrics['mse']:.4f}, KLD: {val_metrics['kld']:.4f}, MPJPE: {val_metrics['mpjpe_mm']:.2f}mm")
         
-        # Log to wandb
-        if not args.no_wandb and config.get('wandb', {}).get('enabled', False):
+        if distributed:
+            torch.distributed.barrier()
+        
+        # Log to wandb (rank 0 only)
+        if rank == 0 and not args.no_wandb and config.get('wandb', {}).get('enabled', False):
             wandb.log({
                 'epoch': epoch,
                 'train/loss': train_metrics['loss'],
@@ -1174,39 +1078,65 @@ def main():
                 'val/mpjpe_mm': val_metrics['mpjpe_mm'],
             })
         
-        # Save checkpoint
+        # Save checkpoint (rank 0 only).
+        # Uses a dataset-named file (e.g. best_checkpoint_h36m.pth) that persists across sweep
+        # runs. A new run only overwrites it if it achieves a strictly better val_loss than
+        # whatever is already stored, so the global best is never lost to a worse sweep agent.
         if val_metrics['loss'] < best_val_loss:
             best_val_loss = val_metrics['loss']
-            checkpoint_path = checkpoint_dir / f'best_epoch{epoch:03d}_val{val_metrics["loss"]:.4f}.pth'
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'val_loss': val_metrics['loss'],
-                'config': config,
-            }, checkpoint_path)
-            print(f"✓ Saved best checkpoint: {checkpoint_path}")
-            
-            # Generate visualizations when saving best model
-            if config['output'].get('save_visualizations', True):
-                generate_validation_visualizations(
-                    model, val_loader, config, device, epoch, dataset_type
-                )
+            if rank == 0:
+                checkpoint_path = checkpoint_dir / global_best_name
+                # Check stored val_loss to decide whether to overwrite the global best
+                stored_val_loss = float('inf')
+                if checkpoint_path.exists():
+                    try:
+                        stored = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+                        stored_val_loss = stored.get('val_loss', float('inf'))
+                    except Exception:
+                        stored_val_loss = float('inf')
+                if val_metrics['loss'] < stored_val_loss:
+                    torch.save({
+                        'epoch': epoch,
+                        'model_state_dict': model_for_save.state_dict(),
+                        'optimizer_state_dict': optimizer.state_dict(),
+                        'val_loss': val_metrics['loss'],
+                        'config': config,
+                    }, checkpoint_path)
+                    print(f"✓ New global best for {dataset_type} (epoch {epoch}, val loss {val_metrics['loss']:.4f} < stored {stored_val_loss:.4f}): {checkpoint_path}")
+                    if not args.no_wandb and config.get('wandb', {}).get('enabled', False):
+                        try:
+                            wandb.save(str(checkpoint_path), base_path=str(checkpoint_dir), policy='now')
+                        except Exception as e:
+                            print(f"Warning: failed to upload checkpoint to wandb: {e}")
+                    # Generate visualizations when saving best model (2 actions, one plot each)
+                    if config['output'].get('save_visualizations', True):
+                        generate_validation_visualizations(
+                            model_for_save, val_loader, config, device, epoch, dataset_type,
+                            actions_per_plot=1,
+                            sample_mode='sequence',
+                            max_actions=2,
+                        )
+                else:
+                    print(f"  Run improved internally (val loss {val_metrics['loss']:.4f}) but global best {stored_val_loss:.4f} still holds")
         
-        # Save periodic checkpoint
-        if epoch % config['wandb'].get('save_interval', 10) == 0:
-            checkpoint_path = checkpoint_dir / f'epoch{epoch:03d}.pth'
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'val_loss': val_metrics['loss'],
-                'config': config,
-            }, checkpoint_path)
-            print(f"✓ Saved checkpoint: {checkpoint_path}")
-    
-    print("\nTraining complete!")
-    if not args.no_wandb and config.get('wandb', {}).get('enabled', False):
+        # Optional periodic checkpoint (rank 0 only)
+        if config.get('output', {}).get('save_periodic_checkpoints', False) and rank == 0:
+            if epoch % config['wandb'].get('save_interval', 10) == 0:
+                checkpoint_path = checkpoint_dir / f'epoch{epoch:03d}.pth'
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model_for_save.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'val_loss': val_metrics['loss'],
+                    'config': config,
+                }, checkpoint_path)
+                print(f"✓ Saved periodic checkpoint: {checkpoint_path}")
+
+    if rank == 0:
+        print("\nTraining complete!")
+    if distributed:
+        torch.distributed.destroy_process_group()
+    if rank == 0 and not args.no_wandb and config.get('wandb', {}).get('enabled', False):
         wandb.finish()
 
 

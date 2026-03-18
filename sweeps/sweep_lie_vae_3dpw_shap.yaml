@@ -2,17 +2,32 @@
 # =====================================================
 # Lie VAE on 3DPW with GGMotion Wrapper (SHAP Mode)
 #
-# This sweep tunes hyperparameters for Lie VAE trained on EXACT GGMotion
-# input sequences (10 frames, 23 joints) for SHAP perturbation analysis.
+# CONTEXT:
+# --------
+# This sweep is informed by the H36M best checkpoint results:
+#   - val_loss: 0.02952 (epoch 149/200)
+#   - lr: 0.000253, weight_decay: 8.42e-5, lambda_kld: 0.00231
+#   - latent_dim: 30, hidden_size: 256, num_components: 3
+#   - decoder_layers: 1, tf_ratio: 0.6, skip_prob: 0
+#
+# 3DPW differs from H36M in two key ways:
+#   1. SMALLER dataset (~25k vs 182k samples) → needs stronger regularization
+#   2. IN-THE-WILD data (noisy, diverse poses) → needs higher lambda_kld
+#
+# Architecture params (latent_dim, hidden_size, layers) use H36M as anchor.
+# Regularization params (lambda_kld, weight_decay) diverge upward for 3DPW.
+#
+# Note: 3DPW has NO action classes (num_actions=1 in config). The VAE
+# learns motion structure purely from reconstruction, not action conditioning.
 #
 # Usage:
-#   1. Initialize sweep: wandb sweep train_configs/sweep_lie_vae_3dpw_shap.yaml
+#   1. Initialize sweep: wandb sweep sweeps/sweep_lie_vae_3dpw_shap.yaml
 #   2. Run agent: wandb agent <sweep_id>
 #   3. Multi-agent: wandb agent <sweep_id> (run multiple in parallel)
 
 project: manifoldshap-lie-3dpw-shap
 program: train/train_lie_vae.py
-method: bayes  # Bayesian optimization
+method: bayes  # Bayesian optimization for efficient search
 metric:
   name: val/mse
   goal: minimize
@@ -20,7 +35,7 @@ metric:
 # Early termination for bad runs
 early_terminate:
   type: hyperband
-  min_iter: 15  # At least 15 epochs before terminating
+  min_iter: 25  # Match H36M v2 (25 epochs before pruning)
   eta: 2
   s: 3
 
@@ -28,61 +43,84 @@ early_terminate:
 parameters:
   # Fixed parameters
   config:
-    value: train_configs/lie_vae_3dpw_shap.yaml
-  
-  # Sweep parameters
-  
-  # ============= Core Architecture =============
-  
-  # Learning rate - critical for smaller dataset
+    value: configs/lie_vae_3dpw_shap.yaml
+
+  # ============= Fixed Architecture Flags =============
+
+  # Lie parameterization - use rotation representation (tested in H36M)
+  use_lie:
+    value: true
+
+  # Time counter - enables time-aware generation (tested in H36M)
+  time_counter:
+    value: true
+
+  # ============= Architecture Parameters =============
+
+  # Latent dimension - 23 joints is very close to H36M's 22j
+  # H36M best: 30. Small dataset → avoid 40+ (risk of overfitting).
+  latent_dim:
+    values: [20, 24, 30]
+
+  # Hidden dimension - GRU/encoder capacity
+  # H36M best: 256. Previous 3DPW sweep capped at 192 which was too low.
+  hidden_size:
+    values: [128, 192, 256]
+
+  # Network depth - prior/posterior/decoder GRU layers
+  # H36M best: prior=1, posterior=1, decoder=1. Start conservative.
+  prior_layers:
+    values: [1, 2]
+  posterior_layers:
+    values: [1, 2]
+  decoder_layers:
+    values: [1, 2]
+
+  # Number of Gaussian mixture components for masked encoder
+  # H36M best: 3. Small dataset → avoid too many components (overfitting).
+  num_components:
+    values: [2, 3, 4]
+
+  # ============= Training Hyperparameters =============
+
+  # Learning rate
+  # H36M best: 0.000253. Architecture-agnostic — use same tightened range.
   lr:
     distribution: log_uniform_values
-    min: 0.0001    # Higher minimum (smaller dataset)
-    max: 0.001     # Need higher LR for small data
-  
-  # Latent dimension - representation capacity
-  latent_dim:
-    values: [16, 24, 30, 40]  # Start smaller (in-the-wild data, less structure)
-  
-  # Hidden dimension - GRU capacity
-  hidden_size:
-    values: [64, 96, 128, 192]  # Smaller range (avoid overfitting)
-  
-  # Number of Gaussian mixture components
-  num_components:
-    values: [1, 2, 3]  # Fewer components (smaller dataset)
-  
-  # Decoder layers
-  decoder_layers:
-    values: [1, 2, 3]
-  
-  # ============= Training Hyperparameters =============
-  
-  # Batch size (3DPW has ~22k samples)
-  batch_size:
-    values: [16, 32, 64]  # Smaller batches (smaller dataset)
-  
-  # KLD weight - CRITICAL for in-the-wild data
+    min: 0.0001
+    max: 0.0005
+
+  # KLD weight (posterior || prior) - MOST IMPORTANT for 3DPW
+  # H36M best: 0.00231 (clean data → low KLD). 3DPW is in-the-wild → higher.
+  # H36M v2 hypothesis: higher lambda_kld → smoother latents → better SHAP.
+  # Drop extreme 0.2 which would collapse reconstruction entirely.
   lambda_kld:
     distribution: log_uniform_values
-    min: 0.005     # Higher minimum (need regularization)
-    max: 0.2       # Higher maximum (prevent overfitting)
-  
+    min: 0.005
+    max: 0.05
+
   # Teacher forcing ratio
+  # H36M best: 0.6. Tighten around this value.
   tf_ratio:
     distribution: uniform
-    min: 0.4
-    max: 0.8
-  
-  # Weight decay - important for small dataset
+    min: 0.5
+    max: 0.75
+
+  # Batch size - small dataset needs small batches for gradient stability
+  batch_size:
+    values: [16, 32, 64]
+
+  # Weight decay - higher than H36M due to small dataset size
+  # H36M best: 8.42e-5. 3DPW needs more regularization → keep upper end high.
   weight_decay:
     distribution: log_uniform_values
-    min: 0.00001   # Higher minimum (prevent overfitting)
-    max: 0.001     # Higher maximum
-  
-  # Skip probability
+    min: 0.00005
+    max: 0.001
+
+  # Skip probability (randomly skip input frames during training)
+  # H36M best: 0. Keep 0.05 as option since 3DPW data is noisier.
   skip_prob:
-    values: [0.0, 0.05, 0.1]
+    values: [0.0, 0.05]
 
 # Command line arguments
 command:
@@ -92,52 +130,29 @@ command:
   - ${args}
   - --wandb
 
-# Notes:
-# ------
-# Key considerations for 3DPW SHAP mode:
+# ============= NOTES FOR INTERPRETING RESULTS =============
 #
-# 1. **Dataset**: 22,829 training samples (with sliding windows)
-#    - MUCH smaller than H36M (182k) and NTU25 (50k)
-#    - High risk of overfitting
-#    - Need strong regularization (higher lambda_kld, weight_decay)
+# Dataset info:
+#   - NO action classes (num_actions=1, unconditional generation)
+#   - 23 joints (SMPL skeleton, filtered from 24)
+#   - Input: (10, 69) - 10 frames × 23 joints × 3 coords
+#   - ~25k training samples (sliding windows from 34 sequences)
+#   - In-the-wild: diverse poses, noise, outdoor scenes
+#   - lambda_kl_qr is fixed in config (not swept) at 0.01
 #
-# 2. **Input format**: (10, 69) - 10 frames, 23 joints × 3
-#    - SMPL skeleton (23 joints from 24)
-#    - Shorter sequences (10 vs 60 frames)
+# Key differences from H36M:
+#   - 7x smaller dataset → strong regularization is critical
+#   - No action conditioning → VAE must capture all motion diversity
+#   - Noisier data → higher lambda_kld than H36M's optimal 0.00231
 #
-# 3. **In-the-wild data**: Very different from controlled lab (H36M)
-#    - More diverse poses, occlusions, noise
-#    - Harder to learn smooth manifold
-#    - May need higher lambda_kld for regularization
-#
-# 4. **No action classes**: Just continuous motion
-#    - Single dummy action class
-#    - Focus purely on reconstruction quality
-#
-# 5. **SHAP goal**: Perturbations must be realistic despite noisy data
-#    - lambda_kld is CRITICAL: need strong regularization
-#    - Recommended range: 0.01-0.05 (higher than H36M)
-#
-# 6. **Small dataset challenges**:
-#    - Use smaller batch sizes (16-32)
-#    - Higher weight decay
-#    - Consider smaller architectures (avoid overfitting)
-#    - May need dropout (not in current sweep)
-#
-# Expected performance:
-# - Target val/mse: < 0.015 (slightly higher than H36M due to noise)
-# - Training time: ~20-30 minutes per epoch on A100 (1,426 batches @bs=16)
-# - Watch for: Overfitting (val/mse >> train/mse)
+# What to look for:
+#   - val/mse target: < 0.05 (harder than H36M due to data diversity)
+#   - Overfitting is the primary risk: val/mse >> train/mse
+#   - lambda_kld sweet spot expected around 0.01-0.03
 #
 # Hyperparameter priorities:
-# 1. lambda_kld - MOST IMPORTANT (prevent overfitting on small data)
-# 2. weight_decay - regularization
-# 3. latent_dim - capacity vs overfitting trade-off
-# 4. batch_size - stability with small data
-# 5. hidden_size - avoid over-parameterization
-#
-# Common issues with small datasets:
-# - Overfitting: val/mse increases while train/mse decreases
-# - Solution: Increase lambda_kld, weight_decay, reduce capacity
-# - Unstable training: Large variance in metrics
-# - Solution: Smaller learning rate, larger batch size
+#   1. lambda_kld - MOST IMPORTANT (prevent overfitting, smooth latents)
+#   2. weight_decay - secondary regularization
+#   3. latent_dim - capacity vs overfitting trade-off
+#   4. batch_size - gradient stability with small data
+#   5. hidden_size - avoid over-parameterization

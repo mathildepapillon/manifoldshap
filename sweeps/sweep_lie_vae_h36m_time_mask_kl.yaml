@@ -1,0 +1,101 @@
+# Weights & Biases Hyperparameter Sweep Configuration
+# =====================================================
+# Lie VAE on Human3.6M - Time-conditioned Mask Embedding + lambda_kl_qr sweep
+#
+# PURPOSE:
+# --------
+# Evaluates how the strength of the KL regularisation between the full encoder
+# q(z|x) and the masked encoder r(z|x_S) affects perturbation quality, now
+# that the masked encoder has a time-varying token (use_time_mask: true).
+#
+# The only swept parameter is lambda_kl_qr [0.001, 0.01] (log-uniform).
+# All other hyperparameters are pinned to the current best H36M sweep result.
+#
+# HYPOTHESIS:
+# -----------
+# Stronger lambda_kl_qr (> current 0.001) forces r(z|x_S) closer to q(z|x),
+# so the decoder generates more realistic motion for the masked body parts.
+# The time conditioning ensures the masked encoder has a meaningful temporal
+# signal to work with, making the KL pressure more effective.
+#
+# USAGE:
+# ------
+# 1. Initialize:  wandb sweep sweeps/sweep_lie_vae_h36m_time_mask_kl.yaml
+# 2. Launch agents (e.g. on GPUs 6 and 7):
+#      CUDA_VISIBLE_DEVICES=6 wandb agent <SWEEP_ID> --count 8 &
+#      CUDA_VISIBLE_DEVICES=7 wandb agent <SWEEP_ID> --count 8 &
+
+project: manifoldshap-lie-h36m-shap
+program: train/train_lie_vae.py
+method: bayes
+metric:
+  name: val/mse
+  goal: minimize
+
+early_terminate:
+  type: hyperband
+  min_iter: 30   # Give each run at least 30 epochs before early stopping
+  eta: 2
+  s: 2
+
+parameters:
+  # Base config — has use_time_mask: true baked in
+  config:
+    value: configs/lie_vae_h36m_shap_time_mask.yaml
+
+  # ── The one swept parameter ──────────────────────────────────────────────
+  lambda_kl_qr:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.01
+
+  # ── Everything else pinned to current best H36M config ───────────────────
+  latent_dim:
+    value: 30
+  hidden_size:
+    value: 256
+  decoder_layers:
+    value: 1
+  posterior_layers:
+    value: 1
+  prior_layers:
+    value: 1
+  num_components:
+    value: 3
+  lr:
+    value: 0.000252731
+  lambda_kld:
+    value: 0.00231
+  tf_ratio:
+    value: 0.6
+  weight_decay:
+    value: 0.0000842
+  batch_size:
+    value: 128
+  skip_prob:
+    value: 0.0
+
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args}
+  - --wandb
+
+# ── NOTES FOR INTERPRETING RESULTS ──────────────────────────────────────────
+#
+# Primary metric: val/mse (reconstruction quality in normalised space)
+#   - Baseline (no time mask): ~0.0181
+#   - Expectation: comparable or slightly higher as lambda_kl_qr increases
+#     (stronger regularisation trades a little reconstruction accuracy for
+#     better perturbation realism)
+#
+# What to look for:
+#   - lambda_kl_qr ~0.001 : minimal change from baseline
+#   - lambda_kl_qr ~0.003-0.005 : sweet spot hypothesis (KL pressure enough
+#     to guide masked encoder without hurting reconstruction)
+#   - lambda_kl_qr ~0.01 : strong regularisation; may degrade val/mse but
+#     produce best perturbation quality — check visualisations manually
+#
+# After the sweep, pick the run with best perturbation quality (visual
+# inspection) that still has val/mse < 0.020 as the new baseline.

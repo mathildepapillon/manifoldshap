@@ -215,8 +215,12 @@ work_dir/
 poetry.lock
 test_*
 manifoldshap/models/old_lie_vae.py
-scripts/
-tests/
+scripts/*
+tests/*
 models/action2motion_base.py
-results/
-analysis/
+results/*
+analysis/*
+sweeps/old/*
+work_dir/*
+configs/smoke/
+cleanup_wandb.py

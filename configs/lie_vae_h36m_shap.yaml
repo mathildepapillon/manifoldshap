@@ -14,7 +14,7 @@ model:
   posterior_layers: 1
   decoder_layers: 1        # Tuned from sweep (was 2)
   num_components: 3        # Tuned from sweep (was 2)
-  use_lie: false
+  use_lie: true
   time_counter: true
 
 # Data Configuration - SHAP MODE
@@ -42,8 +42,8 @@ training:
   lambda_kl_qr: 0.001      # KL regularization weight (encoder || masked_encoder) - REDUCED from 0.01
   kl_qr_mask_ratio: 0.3    # Masking ratio for KL regularization (30% masked)
   use_kl_qr: true          # Enable KL regularization between encoder and masked encoder
-  tf_ratio: 0.7385         # Teacher forcing ratio (tuned from sweep)
-  skip_prob: 0.05          # Skip probability (tuned from sweep)
+  tf_ratio: 0.6            # Probability of using model prediction (autoregressive), matching action-to-motion
+  skip_prob: 0             # No frame skip (match action-to-motion)
   use_scheduler: false
   device: 0
   num_workers: 8           # Increased from 4 for faster data loading
@@ -65,6 +65,7 @@ output:
   work_dir: ./work_dir/lie_vae_h36m_shap
   save_best: true
   save_last: true
+  save_periodic_checkpoints: false   # One checkpoint per run (best_checkpoint.pth only); set true for epoch*.pth
   save_visualizations: true   # Enable visualization artifacts
   num_viz_sequences: 5         # Number of samples to visualize
   viz_frames: 10               # All 10 frames for SHAP sequences

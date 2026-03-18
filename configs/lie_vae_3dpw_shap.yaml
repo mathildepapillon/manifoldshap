@@ -65,9 +65,6 @@ output:
   work_dir: ./work_dir/lie_vae_3dpw_shap
   save_best: true
   save_last: true
-  save_visualizations: true   # Enable visualization artifacts
-  num_viz_sequences: 5         # Number of samples to visualize
-  viz_frames: 10               # All 10 frames for SHAP sequences
   save_visualizations: true
   num_viz_sequences: 5
   viz_frames: 10

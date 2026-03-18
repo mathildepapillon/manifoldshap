@@ -1,6 +1,152 @@
 # ManifoldSHAP: SHAP Analysis on Lie Manifolds for Motion Prediction
 
-A framework for explainable AI in human motion prediction using SHAP analysis on Lie group manifolds. Train variational autoencoders (VAEs) on exact motion sequences from prediction models like GGMotion, then use learned manifold representations to generate perturbations that reveal which body parts matter most for accurate predictions.
+A framework for explainable AI in human motion prediction using SHAP analysis on Lie group manifolds. We train a recurrent **Lie VAE** on exact motion sequences from prediction models (e.g. GGMotion), learn a smooth manifold of plausible motion, then perturb inputs by masking body-part coalitions in latent space and compute SHAP values to see which body parts matter most for predictions.
+
+**References.** The Lie VAE builds on the recurrent VAE and Lie-algebra decoder from **Action2Motion** (Guo et al., 2020). We add a **masked encoder** for coalition-based SHAP and optional KL regularization so perturbations stay on the manifold.
+
+- **Action2Motion**: Guo, C., Zuo, X., Wang, S., Zou, S., Sun, Q., Deng, A., Gong, M., & Cheng, L. (2020). *Action2motion: Conditioned generation of 3d human motions.* ACM MM. [arXiv:2007.15240](https://arxiv.org/abs/2007.15240)
+
+---
+
+## Model (Lie VAE) — Notation and Math
+
+**Notation**
+
+| Symbol | Meaning |
+|--------|--------|
+| $x = (x_1,\ldots,x_T)$ | Motion sequence; $x_t \in \mathbb{R}^D$ is the pose at time $t$ (e.g. $D = 66$ for H36M: 22 joints × 3). |
+| $a \in \mathbb{R}^A$ | Action conditioning one-hot vector. |
+| $\text{cond}_t = [a\,;\,t/(T{-}1)]$ | Condition vector: action concatenated with normalised timestep. |
+| $z_t \in \mathbb{R}^L$ | Latent vector at step $t$, sampled via reparameterization. |
+| $\text{prior\_vec}_t$ | Autoregressive context: previous reconstruction $\hat{x}_{t-1}$ (or $x_{t-1}$ when teacher-forced); zero-initialised at $t=0$. |
+| $h_{\text{prior},t} = [\text{prior\_vec}_t\,;\,\text{cond}_t]$ | Input to the prior network at step $t$. |
+| $h_{\text{post},t} = [x_t\,;\,\text{cond}_t]$ | Input to the posterior network at step $t$. |
+| $h_{\text{dec},t} = [h_{\text{prior},t}\,;\,z_t]$ | Input to the decoder at step $t$. |
+| $S$ | Coalition (subset of joints); $x_{S,t}$ has joints $\notin S$ replaced by a learned mask embedding. |
+
+---
+
+### Four networks and their roles
+
+**Posterior network** — $q_\phi$ (trained; used during training only)
+
+$$
+q_\phi(z_t \mid x_t, a, t) = \mathcal{N}\!\bigl(z_t;\;\mu_q(h_{\text{post},t}),\;\sigma_q^2(h_{\text{post},t})\bigr)
+$$
+
+`posterior_net` (GaussianGRU): takes $h_{\text{post},t} = [x_t\,;\,\text{cond}_t]$, outputs $\mu_q, \log\sigma_q^2$, then samples $z_t = \mu_q + \sigma_q\cdot\varepsilon$, $\varepsilon\sim\mathcal{N}(0,I)$.  
+Called **before** `prior_net` each step so the RNG state is consistent with the original VRNN ordering.
+
+**Prior network** — $p_\theta$ (trained; used at both training and autoregressive inference)
+
+$$
+p_\theta(z_t \mid x_{<t}, a, t) = \mathcal{N}\!\bigl(z_t;\;\mu_p(h_{\text{prior},t}),\;\sigma_p^2(h_{\text{prior},t})\bigr)
+$$
+
+`prior_net` (GaussianGRU): takes $h_{\text{prior},t} = [\text{prior\_vec}_t\,;\,\text{cond}_t]$, outputs $\mu_p, \log\sigma_p^2$.  
+During training, $z_t$ comes from the posterior; KL(q∥p) drives the prior to match it over time (VRNN objective, Chung et al. 2015).
+
+**Decoder** — $p_\theta$ reconstruction (trained; used at training and inference)
+
+$$
+p_\theta(x_t \mid z_t, x_{<t}, a, t)
+$$
+
+`decoder` (DecoderGRULie): takes $h_{\text{dec},t} = [h_{\text{prior},t}\,;\,z_t]$, outputs $\hat{x}_t$.  
+The Lie-algebra head bounds joint-rotation parameters to $(-\pi,\pi]$ via a two-stage $\tanh$ on all axes except the root translation (first 3 dims), providing a smooth continuous representation of SO(3).
+
+**Masked encoder** — $r_\psi$ (trained jointly via KL-QR; used at SHAP inference)
+
+$$
+r_\psi(z_t \mid x_{S,t}, a, t) = \sum_{k=1}^{K} w_k\,\mathcal{N}\!\bigl(z_t;\;\mu_k(h_{\text{masked},t}),\;\sigma_k^2(h_{\text{masked},t})\bigr)
+$$
+
+`masked_encoder` (MaskedGaussianGRU + GaussianMixtureHead): takes $h_{\text{masked},t} = [x_{S,t}\,;\,\text{cond}_t]$ where masked positions are replaced by a learned per-joint embedding (optionally time-conditioned when `use_time_mask=True`). Outputs a $K$-component Gaussian mixture. At SHAP inference the component index is **fixed once per sequence** (selected by mixture weights at $t=0$) so the perturbation stays in one mode and avoids inter-frame jitter.
+
+---
+
+### Training loss
+
+The loss is accumulated over all non-skipped timesteps $t = 0,\ldots,T{-}1$:
+
+$$
+\mathcal{L} \;=\; \underbrace{\bigl\|x_t - \hat{x}_t\bigr\|^2}_{\text{reconstruction (MSE)}}
+\;+\;\lambda_{\text{kld}}\underbrace{D_{\text{KL}}\!\bigl(q_\phi(z_t\mid x_t,a,t)\;\|\;p_\theta(z_t\mid x_{<t},a,t)\bigr)}_{\text{smooth latent space}}
+\;+\;\lambda_{\text{qr}}\underbrace{D_{\text{KL}}\!\bigl(q_\phi(z_t\mid x_t,a,t)\;\|\;r_\psi(z_t\mid x_{S,t},a,t)\bigr)}_{\text{on-manifold perturbations (KL-QR, Monte Carlo)}}
+$$
+
+The KL-QR term $\lambda_{\text{qr}}\,D_{\text{KL}}(q_\phi\,\|\,r_\psi)$ is unique to ManifoldSHAP: it regularises $r_\psi$ to stay close to $q_\phi$, ensuring that samples drawn from the masked encoder at SHAP time stay on the manifold of plausible human poses. Without this term the masked encoder receives no gradient and produces broken skeletons.
+
+---
+
+### Architecture diagram
+
+```mermaid
+flowchart TD
+    XT["x_t  ground-truth pose  BxD"]
+    XST["x_S_t  coalition-masked pose\nnon-S joints replaced by learned embed"]
+    COND["cond_t = concat(action_onehot, t/(T-1))"]
+    PVEC["prior_vec\n0 at t=0; prev reconstruction thereafter"]
+
+    subgraph POST ["Posterior network  q  -  GaussianGRU"]
+        hPost["h_post = concat(x_t, cond)"]
+        postGRU["posterior_net"]
+        muQ["mu_q, logvar_q"]
+        zSamp["z_t = mu_q + sigma_q * eps,  eps ~ N(0,I)"]
+        hPost --> postGRU --> muQ
+        postGRU --> zSamp
+    end
+
+    subgraph PRIOR ["Prior network  p  -  GaussianGRU"]
+        hPrior["h_prior = concat(prior_vec, cond)"]
+        priorGRU["prior_net"]
+        muP["mu_p, logvar_p"]
+        hPrior --> priorGRU --> muP
+    end
+
+    subgraph DEC ["Decoder  -  DecoderGRULie"]
+        hDec["h_dec = concat(h_prior, z_t)"]
+        decGRU["decoder"]
+        xHat["x_hat_t  reconstructed pose  BxD"]
+        hDec --> decGRU --> xHat
+    end
+
+    subgraph MENC ["Masked encoder  r  -  MaskedGaussianGRU"]
+        maskGRU["masked_encoder"]
+        gmmOut["GMM: w_k, mu_k, sigma_k  (K components)"]
+        maskGRU --> gmmOut
+    end
+
+    subgraph LOSS ["Training loss  (summed over T steps)"]
+        lMSE["MSE(x_hat_t, x_t)  reconstruction"]
+        lKLD["KL-VAE:  lambda_kld * KL(q, p)"]
+        lQR["KL-QR:  lambda_qr * KL(q, r)"]
+        lTot["L = MSE + KL-VAE + KL-QR"]
+        lMSE --> lTot
+        lKLD --> lTot
+        lQR --> lTot
+    end
+
+    XT --> hPost
+    COND --> hPost
+    PVEC --> hPrior
+    COND --> hPrior
+    hPrior --> hDec
+    zSamp --> hDec
+    XST --> maskGRU
+    COND --> maskGRU
+    xHat --> lMSE
+    XT --> lMSE
+    muQ --> lKLD
+    muP --> lKLD
+    muQ --> lQR
+    gmmOut --> lQR
+
+    xHat -. "autoregressive: prior_vec = x_hat_t" .-> PVEC
+    XT -. "teacher-forced: prior_vec = x_t" .-> PVEC
+```
+
+---
 
 ## Overview
 
@@ -109,16 +255,24 @@ python3 train/train_lie_vae.py \
 - `train/kl_qr`, `val/kl_qr` - Masked encoder regularization (target: 5-10)
 - Lower `kl_qr` → Better on-manifold perturbations
 
-**Step 3: Perform SHAP analysis**
+**Step 3: Assess perturbation quality**
+
+Before running SHAP, verify the LieVAE is producing sensible perturbations (see [Perturbation Quality Assessment](#perturbation-quality-assessment) below):
 
 ```bash
-# Compute SHAP values for body part coalitions
-python scripts/compute_shap.py \
-  --checkpoint work_dir/lie_vae_h36m_shap/best.ckpt \
-  --ggmotion-checkpoint path/to/ggmotion.pt \
-  --dataset-path data/h36m/h36m \
-  --coalitions left_arm right_arm left_leg right_leg torso \
-  --num-samples 1000
+python analysis/perturbation_quality/run_quality.py \
+  --checkpoint work_dir/lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth \
+  --dataset h36m --data-path data/h36m/h36m \
+  --n-sequences 50 --n-samples 10
+```
+
+**Step 4: Run LOO SHAP attribution on GGMotion** (see [SHAP on GGMotion](#shap-on-ggmotion) below):
+
+```bash
+python analysis/shap_on_ggmotion/run_shap.py \
+  --lie-checkpoint work_dir/lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth \
+  --dataset h36m --data-path data/h36m/h36m \
+  --n-sequences 100 --n-samples 10
 ```
 
 ### NTU RGB+D Training
@@ -167,110 +321,75 @@ sample['x']  # (10, 66) - EXACT same values, just reshaped
 
 ### Lie VAE Model
 
-Self-contained recurrent VAE with Lie algebra parameterization:
+A recurrent VRNN-style VAE with four learned networks (see full math and training diagram in [Model section](#model-lie-vae--notation-and-math) above):
 
-```
-Input (10, D) → GRU Encoder → Latent (z) → GRU Decoder → Output (10, D)
-                    ↓
-                 μ, log(σ²)
-                    ↓
-            Reparameterization
-                    ↓
-                  z ~ N(μ, σ²)
-```
+| Network | Class | Role |
+|---------|-------|------|
+| `posterior_net` | `GaussianGRU` | Encodes $q_\phi(z_t\mid x_t, a, t)$ — full observed frame |
+| `prior_net` | `GaussianGRU` | Encodes $p_\theta(z_t\mid x_{<t}, a, t)$ — causal context only |
+| `decoder` | `DecoderGRULie` | Decodes $p_\theta(x_t\mid z_t, x_{<t}, a, t)$ with Lie-algebra rotation bounds |
+| `masked_encoder` | `MaskedGaussianGRU` | Encodes $r_\psi(z_t\mid x_{S,t}, a, t)$ — partially observed frame for SHAP |
 
-**Components**:
-- **GaussianGRU**: Recurrent encoder outputting Gaussian distribution parameters
-- **DecoderGRULie**: Decoder with Lie algebra for rotation-aware outputs
-- **MaskedGaussianGRU**: Masked encoder for coalition-based perturbations
-- **ELBO Loss**: Reconstruction loss + KL divergence + **KL regularization**
+**Lie-algebra decoder**: joint rotations are parameterised as axis-angle vectors in $\mathfrak{so}(3)$, bounded to $(-\pi,\pi]$ by a two-stage $\tanh$ applied in `DecoderGRULie`. The root joint's 3D translation passes through unchanged (no rotation constraint). This prevents gimbal lock and ensures smooth interpolation.
 
-**Training Loss**:
-```
-L = MSE(x, x_recon) + λ_kld * KL(q(z|x) || p(z)) + λ_qr * KL(q(z|x) || r(z|x_S))
-    ^^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    Reconstruction    VAE regularization           Masked encoder regularization
-                      (smooth latent space)        (on-manifold perturbations)
-```
+**KL-QR regularisation**: during training, a batch of random body-part / temporal coalitions is sampled and the masked encoder is run alongside the posterior. The term $\lambda_{\text{qr}}\,D_{\text{KL}}(q_\phi \| r_\psi)$ backpropagates gradients into `masked_encoder` and teaches it to stay close to the full-observation posterior — a prerequisite for on-manifold SHAP perturbations.
 
-Where:
-- `q(z|x)` = Encoder distribution (from full input)
-- `p(z)` = Prior distribution (from previous timesteps)
-- `r(z|x_S)` = Masked encoder distribution (from partially observed input)
-- `x_S` = Masked input (e.g., right arm hidden)
-
-**Why KL regularization matters**:
-- Without `λ_qr`: Masked encoder never receives gradients → produces off-manifold samples
-- With `λ_qr`: Masked encoder learns to match encoder → produces realistic perturbations
-- Result: SHAP perturbations stay on the manifold of plausible human poses
-
-**Key Properties**:
-- Processes sequences timestep-by-timestep
-- Learns smooth manifold of realistic human motion
-- Supports masking of body part coalitions in latent space
-- Preserves rotation structure via Lie algebra
-- **Guarantees on-manifold perturbations via KL regularization**
+**Key hyperparameters**:
+- `latent_dim` (L): size of $z_t$; 20–48 works well across datasets
+- `lambda_kld`: weight on KL(q∥p); regularises the latent space (0.001–0.1)
+- `lambda_kl_qr`: weight on KL(q∥r); controls perturbation quality (0.005–0.05)
+- `tf_ratio`: fraction of batches using model prediction as autoregressive context (0.5–0.7)
 
 ## Project Structure
 
 ```
 manifoldshap/
-├── data/
-│   ├── ggmotion_input_wrapper.py    # SHAP wrapper (CRITICAL)
-│   ├── ntu25_lie_dataset.py         # NTU RGB+D 60 classes
-│   ├── ntu120_lie_dataset.py        # NTU RGB+D 120 classes
-│   ├── feeder_ntu.py                # NTU data feeder
-│   ├── preprocessing/               # NTU preprocessing utilities
-│   ├── bone_pairs.py                # Skeleton structure definitions
-│   └── tools.py                     # Data utilities
-├── models/
-│   ├── lie_vae.py                   # Core Lie VAE implementation
-│   └── lie_vae_lightning.py         # PyTorch Lightning wrapper
-├── losses/
-│   └── elbo.py                      # ELBO loss function
-├── graph/
-│   ├── ntu_rgb_d.py                 # NTU skeleton graph
-│   └── tools.py                     # Graph utilities
-├── perturbations/
-│   ├── body_parts.py                # Body part definitions
-│   └── coalition.py                 # Coalition-based masking
-├── shap/
-│   └── manifold_shap.py             # SHAP analysis implementation
-└── visualization/
-    └── skeleton_viz.py              # Skeleton visualization
-
-scripts/
-├── train_lie_vae.py                 # Universal training script
-├── train_lie_vae_ddp.py             # Distributed training
-├── train_lie_vae_ntu25.py           # NTU25 specific
-├── train_lie_vae_ntu120.py          # NTU120 specific
-├── verify_ggmotion_exact_match.py   # Wrapper verification (CRITICAL)
-├── compute_shap.py                  # SHAP analysis
-├── visualize_sequences.py           # Sequence visualization
-├── visualize_manifold_perturbations.py  # Manifold perturbation visualization
-├── analyze_kl_divergence.py         # KL divergence analysis for debugging
-├── visualize_latent.py              # Latent space visualization
-├── analyze_sweep.py                 # Sweep analysis
-└── sweep_lie_vae.sh                 # Hyperparameter sweep
-
-train_configs/
-├── lie_vae_h36m_shap.yaml          # H36M SHAP config
-├── lie_vae_3dpw_shap.yaml          # 3DPW SHAP config
-├── lie_vae_cmu_shap.yaml           # CMU SHAP config
-├── lie_vae_h36m.yaml               # H36M reference config
-├── lie_vae_3dpw.yaml               # 3DPW reference config
-├── lie_vae_ntu25.yaml              # NTU25 config
-├── lie_vae_ntu120.yaml             # NTU120 config
-├── sweep_lie_vae_h36m_shap.yaml    # H36M hyperparameter sweep
-├── sweep_lie_vae_3dpw_shap.yaml    # 3DPW hyperparameter sweep
-├── sweep_lie_vae_cmu_shap.yaml     # CMU hyperparameter sweep
-└── sweep_lie_vae.yaml              # NTU hyperparameter sweep
-
-tests/
-├── test_vae.py                      # VAE unit tests
-├── test_losses.py                   # Loss function tests
-├── test_perturbations.py            # Perturbation tests
-└── test_shap.py                     # SHAP tests
+├── analysis/
+│   ├── perturbation_quality/
+│   │   ├── metrics.py               # drift / fidelity / diversity metrics
+│   │   └── run_quality.py           # CLI: assess LieVAE perturbation quality
+│   └── shap_on_ggmotion/
+│       ├── ggmotion.py              # load_ggmotion + predict_mpjpe
+│       └── run_shap.py              # CLI: LOO SHAP attribution on GGMotion
+├── manifoldshap/
+│   ├── loaders/ggmotion/
+│   │   └── ggmotion_input_wrapper.py  # SHAP wrapper (CRITICAL)
+│   ├── models/
+│   │   ├── lie_vae.py               # Core Lie VAE implementation
+│   │   └── lie_vae_lightning.py     # PyTorch Lightning wrapper
+│   ├── perturbations/
+│   │   ├── body_parts.py            # Body part definitions (H36M, CMU, 3DPW)
+│   │   └── coalition.py             # Coalition-based masking utilities
+│   ├── analysis/
+│   │   └── drift_utils.py           # compute_drift / reshape_to_joints helpers
+│   └── visualization/
+│       ├── skeleton_viz.py          # Skeleton plotting
+│       └── perturbation_viz.py      # generate_manifold_perturbation helpers
+├── train/
+│   └── train_lie_vae.py             # Universal training + DDP script
+├── configs/
+│   ├── lie_vae_h36m_shap.yaml       # H36M SHAP config
+│   ├── lie_vae_3dpw_shap.yaml       # 3DPW SHAP config
+│   └── lie_vae_cmu_shap.yaml        # CMU SHAP config
+├── sweeps/
+│   ├── sweep_lie_vae_h36m_shap.yaml
+│   ├── sweep_lie_vae_3dpw_shap.yaml
+│   └── sweep_lie_vae_cmu_shap.yaml
+├── results/                         # auto-created by analysis scripts
+│   ├── perturbation_quality/
+│   │   ├── h36m/quality_metrics.csv
+│   │   └── h36m/quality_summary.png
+│   └── shap_on_ggmotion/
+│       ├── h36m/shap_attributions.csv
+│       └── h36m/shap_summary.png
+├── work_dir/                        # checkpoints, visualisations, wandb
+│   ├── lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth
+│   ├── lie_vae_cmu_shap/checkpoints/best_checkpoint_cmu.pth
+│   └── lie_vae_3dpw_shap/checkpoints/best_checkpoint_3dpw.pth
+└── tests/
+    ├── test_perturbation_quality.py # 18 unit tests for metrics.py
+    ├── test_ggmotion_loader.py      # 13 unit + integration tests for ggmotion.py
+    └── conftest.py
 ```
 
 ## Configuration
@@ -353,6 +472,44 @@ python train/train_lie_vae.py --config train_configs/lie_vae_h36m_shap.yaml
 3. Trains Lie VAE to model the manifold of these sequences
 4. Learns to encode/decode realistic human motion
 
+### SHAP Inference Pipeline
+
+At inference time only `masked_encoder` and `decoder` are active. The posterior and prior networks are not used.
+
+```mermaid
+flowchart TD
+    X["x = (x_1, ..., x_T)  original T-frame sequence  TxD"]
+    S["Coalition S  e.g. left_arm, right_leg, upper_body"]
+    A["action label  a"]
+
+    X --> MASK["masking: non-S joints set to sentinel -1"]
+    S --> MASK
+    MASK --> XS["x_S = (x_S_1, ..., x_S_T)  partially observed"]
+
+    A --> COND2["cond_t = concat(action, t/(T-1))"]
+
+    XS --> EMBED["MaskEmbedding\nsentinel -1 values -> learned per-joint token\n(optionally time-conditioned)"]
+    EMBED --> MENCGRU["masked_encoder  MaskedGaussianGRU\nautoregressively over T frames"]
+    COND2 --> MENCGRU
+
+    MENCGRU --> GMMPARAMS["GMM params: w_k, mu_k, sigma_k  (K components)"]
+    GMMPARAMS --> FIXCOMP["fix component k* = argmax(w_k) at t=0\nfor temporal coherence across frames"]
+    FIXCOMP --> ZSAMP["z_t ~ N(mu_k*, sigma_k*)  per frame"]
+
+    ZSAMP --> DEC2["decoder  DecoderGRULie\nautoregressive prior_vec from prev frame"]
+    DEC2 --> FRAME["x_hat_S_t  perturbed pose frame"]
+    FRAME --> STACK["stack over T frames"]
+    STACK --> XHATS["x_hat_S  on-manifold perturbed sequence  TxD\nrealistic human motion with coalition S replaced"]
+
+    X --> GGMORIG["GGMotion(x)  baseline\nMPJPE_orig"]
+    XHATS --> GGMPERT["GGMotion(x_hat_S)  perturbed\nMPJPE_S"]
+
+    GGMORIG --> SHAPVAL["delta_MPJPE = MPJPE_S - MPJPE_orig\nSHAP contribution of coalition S\npositive = GGMotion depends on S"]
+    GGMPERT --> SHAPVAL
+```
+
+For full Shapley values, the above is repeated over all $2^{|\text{features}|}$ coalitions (or sampled subsets for Monte Carlo estimation), and the Shapley formula weights the marginal contributions.
+
 ### SHAP Analysis Phase
 
 ```python
@@ -433,6 +590,246 @@ Example insights:
 - Walking: Legs have high SHAP values, arms have low values
 - Reaching: Arms have high SHAP values, legs have low values
 - Sitting down: Torso and legs have high values
+
+---
+
+## Perturbation Quality Assessment
+
+> `analysis/perturbation_quality/`
+
+Before using LieVAE perturbations for SHAP attribution it is essential to
+verify that the masked encoder is working correctly.  Three complementary
+metrics characterise each body-part perturbation:
+
+| Metric | What it measures | Good sign |
+|--------|-----------------|-----------|
+| **Drift** (masked joints) | How far the masked joints move from the original | Non-trivial positive value |
+| **Fidelity error** (unmasked joints) | How well the non-masked joints are preserved | Small — ideally near zero |
+| **Diversity** | Mean pairwise distance between stochastic draws | Positive — confirms GMM is explored |
+
+A healthy model has **drift > fidelity** (perturbations are meaningful but
+context is preserved) and **diversity > 0** (the GMM posterior is not collapsed).
+
+### Usage
+
+```bash
+python analysis/perturbation_quality/run_quality.py \
+  --checkpoint work_dir/lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth \
+  --dataset    h36m \
+  --data-path  data/h36m/h36m \
+  --n-sequences 50 \
+  --n-samples   10 \
+  --output      results/
+```
+
+**Other datasets** — replace `--dataset` and `--data-path`:
+
+```bash
+# CMU
+python analysis/perturbation_quality/run_quality.py \
+  --checkpoint work_dir/lie_vae_cmu_shap/checkpoints/best_checkpoint_cmu.pth \
+  --dataset cmu --data-path data/cmu
+
+# 3DPW
+python analysis/perturbation_quality/run_quality.py \
+  --checkpoint work_dir/lie_vae_3dpw_shap/checkpoints/best_checkpoint_3dpw.pth \
+  --dataset 3dpw --data-path data/3DPW
+```
+
+**Smoke test** (completes in seconds, no GPU required):
+
+```bash
+python analysis/perturbation_quality/run_quality.py \
+  --checkpoint work_dir/lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth \
+  --dataset h36m --data-path data/h36m/h36m \
+  --n-sequences 5 --n-samples 2
+```
+
+### Outputs
+
+Saved to `results/perturbation_quality/{dataset}/`:
+
+```
+results/perturbation_quality/h36m/
+├── quality_metrics.csv     # one row per (seq_idx, body_part)
+└── quality_summary.png     # grouped bar chart: drift / fidelity / diversity
+```
+
+The CSV has columns `seq_idx, part, drift, fidelity, diversity`.
+
+### Interpreting Results
+
+Example output for H36M (`best_checkpoint_h36m.pth`, n=5 sequences):
+
+```
+Body Part            Drift     Fidelity   Diversity
+--------------------------------------------------
+left_arm            0.9591      0.2475      0.3342
+right_arm           0.7080      0.2747      0.2662
+right_leg           0.5705      0.2708      0.3643
+left_leg            0.3659      0.2783      0.2686
+head                0.3865      0.2873      0.2025
+spine               0.1384      0.2975      0.0782
+```
+
+- Arms have the **highest drift**: they span a wide range of motion so the
+  masked encoder samples diverse alternatives.
+- **Fidelity errors are consistent** (~0.27): the decoder preserves
+  non-masked joints regardless of which body part was masked.
+- **Spine diversity is low** (~0.08): the spine is tightly constrained by
+  the prior — expected behaviour.
+
+### Diagnosing Problems
+
+| Symptom | Likely cause | Fix |
+|---------|-------------|-----|
+| Drift ≈ 0 for all parts | Masked encoder ignores mask | Increase `lambda_kl_qr` in config |
+| Fidelity > Drift | Decoder corrupts context joints | Decrease `lambda_kl_qr` or increase `lambda_kld` |
+| Diversity ≈ 0 | GMM mode collapse | Increase `num_components` or reduce `latent_dim` |
+
+### Python API
+
+```python
+from analysis.perturbation_quality.metrics import evaluate_body_part
+import torch
+
+results = evaluate_body_part(
+    model, x, y_onehot,
+    part_name="left_arm",
+    dataset="h36m",
+    device=torch.device("cuda"),
+    n_samples=10,
+)
+# {"drift": 0.96, "fidelity": 0.25, "diversity": 0.33}
+```
+
+---
+
+## SHAP on GGMotion
+
+> `analysis/shap_on_ggmotion/`
+
+This module runs **Leave-One-Out (LOO) SHAP attribution**: for each body part
+we measure how much masking it increases GGMotion's prediction error (ΔMPJPE).
+
+```
+ΔMPJPE = mean_MPJPE(perturbed input) − MPJPE(original input)
+```
+
+A large positive ΔMPJPE means that body part is *important* to GGMotion — the
+model relies on those joints to predict future poses.
+
+### Prerequisites
+
+- A trained LieVAE checkpoint (`best_checkpoint_{dataset}.pth`)
+- GGMotion cloned to `../GGMotion` (or `/home/papillon/code/GGMotion`)
+- **CUDA GPU** — GGMotion's `cosine_embedding` unconditionally calls `.cuda()`
+
+### Usage
+
+```bash
+python analysis/shap_on_ggmotion/run_shap.py \
+  --lie-checkpoint work_dir/lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth \
+  --dataset        h36m \
+  --data-path      data/h36m/h36m \
+  --n-sequences    100 \
+  --n-samples      10  \
+  --output         results/
+```
+
+The script auto-discovers the GGMotion experiment directory from
+`../GGMotion/exp/{dataset}_short_best/`.  Override with `--ggmotion-dir` if
+your layout differs:
+
+```bash
+python analysis/shap_on_ggmotion/run_shap.py \
+  --lie-checkpoint work_dir/lie_vae_cmu_shap/checkpoints/best_checkpoint_cmu.pth \
+  --dataset cmu \
+  --data-path data/cmu \
+  --ggmotion-dir /custom/path/GGMotion/exp/cmu_short_best
+```
+
+**Smoke test** (~30 s on a single GPU):
+
+```bash
+python analysis/shap_on_ggmotion/run_shap.py \
+  --lie-checkpoint work_dir/lie_vae_h36m_shap/checkpoints/best_checkpoint_h36m.pth \
+  --dataset h36m --data-path data/h36m/h36m \
+  --n-sequences 10 --n-samples 2
+```
+
+### Outputs
+
+Saved to `results/shap_on_ggmotion/{dataset}/`:
+
+```
+results/shap_on_ggmotion/h36m/
+├── shap_attributions.csv    # one row per (seq_idx, body_part)
+└── shap_summary.png         # ranked bar chart: mean ΔMPJPE per body part
+```
+
+The CSV has columns `seq_idx, part, baseline_mpjpe, mean_perturbed_mpjpe, delta_mpjpe`.
+
+### Interpreting Results
+
+Example output for H36M (n=10 sequences, n_samples=2):
+
+```
+--- LOO SHAP Summary (ΔMPJPE in mm, higher = more important) ---
+Body Part            Mean ΔMPJPE       Std
+--------------------------------------------
+right_arm                +136.01     33.54
+left_arm                 +121.56     39.80
+right_leg                +101.64     22.87
+head                      +91.31     27.78
+spine                     +86.61     20.72
+left_leg                  +84.93     23.30
+```
+
+**Reading the table:**
+
+- A large positive ΔMPJPE means masking that body part substantially increases
+  GGMotion's prediction error → the model *depends* on those joints.
+- Arms rank highest because arm motion carries strong temporal context
+  even in action-unconditional prediction.
+- The `baseline_mpjpe` column lets you cross-check: on difficult sequences
+  (high baseline) the absolute ΔMPJPE values will naturally be lower.
+- Increase `--n-sequences` (≥100) and `--n-samples` (≥10) for publication results.
+
+### Scale Conversion
+
+LieVAE is trained with `scale=100` (positions in units of 10 mm); GGMotion
+uses `scale=1000` (positions in metres).  The script handles this automatically:
+
+```
+ggmotion_input = denorm(x_lie) × (lie_scale / gg_scale) = denorm(x_lie) × 0.1
+```
+
+MPJPE is always reported in **millimetres** (GGMotion's convention).
+
+### Python API
+
+```python
+from analysis.shap_on_ggmotion.ggmotion import load_ggmotion, predict_mpjpe
+import torch
+
+device = torch.device("cuda")   # REQUIRED — GGMotion needs CUDA
+
+meta = load_ggmotion("h36m", "data/h36m/h36m", device)
+# meta keys: model, scale, input_n, output_n, dim_used,
+#            num_joints_full, dataset_type, dataset
+
+input_seq, _, all_seq = meta["dataset"][0]   # GGMotion scale, numpy arrays
+mpjpe = predict_mpjpe(
+    meta,
+    torch.from_numpy(input_seq).float(),
+    torch.from_numpy(all_seq).float(),
+    device,
+)
+print(f"MPJPE: {mpjpe:.1f} mm")
+```
+
+---
 
 ## Visualization
 
@@ -734,11 +1131,15 @@ python scripts/verify_ggmotion_exact_match.py \
 ### Run Unit Tests
 
 ```bash
-# All tests
-pytest tests/
+# All tests (31 total as of this writing)
+conda run -n manifoldshap python -m pytest tests/ -v
 
-# Specific test
-pytest tests/test_vae.py -v
+# Perturbation quality metrics (18 tests, no GPU or data needed)
+pytest tests/test_perturbation_quality.py -v
+
+# GGMotion loader (8 unit + 5 integration tests)
+# Integration tests auto-skip if CUDA/data not available
+pytest tests/test_ggmotion_loader.py -v
 
 # With coverage
 pytest tests/ --cov=manifoldshap --cov-report=html

@@ -2,17 +2,26 @@
 # =====================================================
 # Lie VAE on CMU Mocap with GGMotion Wrapper (SHAP Mode)
 #
-# This sweep tunes hyperparameters for Lie VAE trained on EXACT GGMotion
-# input sequences (10 frames, 25 joints) for SHAP perturbation analysis.
+# CONTEXT:
+# --------
+# This sweep is informed by the H36M best checkpoint results:
+#   - val_loss: 0.02952 (epoch 149/200)
+#   - lr: 0.000253, weight_decay: 8.42e-5, lambda_kld: 0.00231
+#   - latent_dim: 30, hidden_size: 256, num_components: 3
+#   - decoder_layers: 1, tf_ratio: 0.6, skip_prob: 0
+#
+# CMU is structurally similar to H36M (clean lab mocap, multiple action
+# classes, 10-frame sequences), so H36M values are used as strong anchors.
+# The main difference is 25 joints vs 22, requiring slightly more capacity.
 #
 # Usage:
-#   1. Initialize sweep: wandb sweep train_configs/sweep_lie_vae_cmu_shap.yaml
+#   1. Initialize sweep: wandb sweep sweeps/sweep_lie_vae_cmu_shap.yaml
 #   2. Run agent: wandb agent <sweep_id>
 #   3. Multi-agent: wandb agent <sweep_id> (run multiple in parallel)
 
 project: manifoldshap-lie-cmu-shap
 program: train/train_lie_vae.py
-method: bayes  # Bayesian optimization
+method: bayes  # Bayesian optimization for efficient search
 metric:
   name: val/mse
   goal: minimize
@@ -20,7 +29,7 @@ metric:
 # Early termination for bad runs
 early_terminate:
   type: hyperband
-  min_iter: 15
+  min_iter: 25  # Match H36M v2 (25 epochs before pruning)
   eta: 2
   s: 3
 
@@ -28,59 +37,81 @@ early_terminate:
 parameters:
   # Fixed parameters
   config:
-    value: train_configs/lie_vae_cmu_shap.yaml
-  
-  # Sweep parameters
-  
-  # ============= Core Architecture =============
-  
+    value: configs/lie_vae_cmu_shap.yaml
+
+  # ============= Fixed Architecture Flags =============
+
+  # Lie parameterization - use rotation representation (tested in H36M)
+  use_lie:
+    value: true
+
+  # Time counter - enables time-aware generation (tested in H36M)
+  time_counter:
+    value: true
+
+  # ============= Architecture Parameters =============
+
+  # Latent dimension - 25 joints needs same capacity as H36M 22j, maybe slightly more
+  # H36M best: 30. Explore 24-40 range.
+  latent_dim:
+    values: [24, 30, 36, 40]
+
+  # Hidden dimension - GRU/encoder capacity
+  # H36M best: 256. Drop small values that H36M never chose.
+  hidden_size:
+    values: [128, 192, 256]
+
+  # Network depth - prior/posterior/decoder GRU layers
+  # H36M best: prior=1, posterior=1, decoder=1
+  prior_layers:
+    values: [1, 2]
+  posterior_layers:
+    values: [1, 2]
+  decoder_layers:
+    values: [1, 2]
+
+  # Number of Gaussian mixture components for masked encoder
+  # H36M best: 3. Explore upward as done in H36M v2 sweep.
+  num_components:
+    values: [3, 4, 5, 6]
+
+  # ============= Training Hyperparameters =============
+
   # Learning rate
+  # H36M best: 0.000253. Upper half of [0.0001, 0.001] was never chosen.
   lr:
     distribution: log_uniform_values
     min: 0.0001
-    max: 0.001
-  
-  # Latent dimension
-  latent_dim:
-    values: [24, 30, 40, 48]  # CMU has 25 joints (most complex skeleton)
-  
-  # Hidden dimension
-  hidden_size:
-    values: [96, 128, 192, 256]
-  
-  # Number of Gaussian mixture components
-  num_components:
-    values: [1, 2, 3, 4]
-  
-  # Decoder layers
-  decoder_layers:
-    values: [1, 2, 3]
-  
-  # ============= Training Hyperparameters =============
-  
-  # Batch size (CMU dataset size TBD - adjust based on actual data)
-  batch_size:
-    values: [32, 64, 128]
-  
-  # KLD weight
+    max: 0.0005
+
+  # KLD weight (posterior || prior)
+  # H36M best: 0.00231. CMU is equally clean mocap - use same range.
   lambda_kld:
     distribution: log_uniform_values
     min: 0.001
-    max: 0.1
-  
+    max: 0.02
+
   # Teacher forcing ratio
+  # H36M best: 0.6. Align with H36M v2 range [0.6, 0.85].
   tf_ratio:
     distribution: uniform
-    min: 0.4
-    max: 0.8
-  
+    min: 0.6
+    max: 0.85
+
+  # Batch size - CMU dataset is similar size to H36M
+  # H36M best: 128. Raise upper bound.
+  batch_size:
+    values: [64, 128, 192]
+
   # Weight decay
+  # H36M best: 8.42e-5. Center range around this value.
   weight_decay:
     distribution: log_uniform_values
-    min: 0.000001
-    max: 0.0001
-  
-  # Skip probability
+    min: 0.00003
+    max: 0.0002
+
+  # Skip probability (randomly skip input frames during training)
+  # H36M best: 0. Keep as option.
   skip_prob:
     values: [0.0, 0.05, 0.1]
 
@@ -92,33 +123,25 @@ command:
   - ${args}
   - --wandb
 
-# Notes:
-# ------
-# Key considerations for CMU SHAP mode:
+# ============= NOTES FOR INTERPRETING RESULTS =============
 #
-# 1. **Dataset**: Size TBD (depends on CMU data available)
-#    - 8 action classes
-#    - High-quality motion capture (clean data like H36M)
+# Dataset info:
+#   - 8 action classes (walking, running, jumping, etc.)
+#   - 25 joints (filtered from 38 CMU markers)
+#   - Input: (10, 75) - 10 frames × 25 joints × 3 coords
+#   - Clean lab mocap (similar quality to H36M)
+#   - lambda_kl_qr is fixed in config (not swept) at 0.01
 #
-# 2. **Input format**: (10, 75) - 10 frames, 25 joints × 3
-#    - LARGEST skeleton (25 joints)
-#    - Same short sequences (10 frames)
-#    - May need larger latent_dim than H36M
+# Key differences from H36M:
+#   - 25 joints vs 22: may need latent_dim=36 or 40
+#   - 8 actions vs 15: less action diversity to capture
 #
-# 3. **Clean mocap data**: Similar to H36M
-#    - Well-structured motion
-#    - Lower lambda_kld than 3DPW
-#    - Similar range to H36M (0.01-0.05)
-#
-# 4. **SHAP goal**: Learn realistic perturbations for 8 action classes
-#    - Walking, running, jumping, etc.
-#    - Focus on smooth, physically plausible perturbations
-#
-# Expected performance:
-# - Target val/mse: < 0.01 (similar to H36M)
-# - Training time: TBD based on dataset size
+# What to look for:
+#   - val/mse target: < 0.03 (comparable to H36M 0.02952)
+#   - Watch for overfitting: val/mse >> train/mse
+#   - Higher lambda_kld → smoother latents → better SHAP perturbations
 #
 # Hyperparameter priorities:
-# 1. latent_dim - need capacity for 25 joints
-# 2. lambda_kld - balance reconstruction vs smoothness
-# 3. hidden_size - sequence modeling
+#   1. latent_dim - capacity for 25 joints
+#   2. lambda_kld - regularization quality
+#   3. hidden_size - sequence modeling capacity

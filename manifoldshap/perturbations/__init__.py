@@ -1,5 +1,13 @@
-"""Perturbation utilities for creating coalitions."""
+"""Perturbation utilities for creating coalitions and measuring perturbation quality."""
 
+from .drift_utils import (
+    get_h36m_action_name,
+    reshape_to_joints,
+    mask_body_part,
+    compute_centroid,
+    compute_drift,
+    compute_temporal_drift,
+)
 from .body_parts import (
     BODY_PARTS,
     BODY_REGIONS,
@@ -24,6 +32,13 @@ from .coalition import (
 )
 
 __all__ = [
+    # Drift / perturbation quality metrics
+    "get_h36m_action_name",
+    "reshape_to_joints",
+    "mask_body_part",
+    "compute_centroid",
+    "compute_drift",
+    "compute_temporal_drift",
     # Body parts
     "BODY_PARTS",
     "BODY_REGIONS",

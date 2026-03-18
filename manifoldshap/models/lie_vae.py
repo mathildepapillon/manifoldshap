@@ -22,11 +22,14 @@ Reference:
     https://arxiv.org/pdf/2007.15240.pdf
 """
 
-from typing import Tuple, Optional
+import random
+from typing import Dict, List, Tuple, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from manifoldshap.losses.elbo import kl_gaussian_mixture
 
 
 class GaussianGRU(nn.Module):
@@ -417,22 +420,42 @@ class MaskEmbedding(nn.Module):
     This approach is inspired by masked language modeling (e.g., BERT) but
     adapted for continuous motion data with coalition-based feature masking.
     
+    When use_time_conditioning=True, a lightweight learned linear projection of
+    the normalised timestep t/(T-1) is added to the base mask token, giving the
+    downstream GRU a different signal for each frame even when joints are absent.
+    This prevents the GRU from accumulating identical inputs for masked joints
+    across all timesteps, which was the root cause of static-looking perturbations.
+    The time_proj layer is only created when the flag is True, so existing
+    checkpoints (trained without time conditioning) load with strict=True unchanged.
+    
     Args:
         embed_dim: Dimension of the embedding.
+        use_time_conditioning: If True, add a learned linear projection of the
+            normalised timestep to the mask token. Default False.
     """
     
-    def __init__(self, embed_dim: int):
+    def __init__(self, embed_dim: int, use_time_conditioning: bool = False):
         super().__init__()
+        self.use_time_conditioning = use_time_conditioning
         self.mask_embed = nn.Parameter(torch.zeros(embed_dim))
         nn.init.normal_(self.mask_embed, mean=0, std=0.02)
+        if use_time_conditioning:
+            self.time_proj = nn.Linear(1, embed_dim)
     
-    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+        time_frac: Optional[float] = None,
+    ) -> torch.Tensor:
         """Replace masked positions with learned embedding.
         
         Args:
             x: Input tensor of shape (B, input_size).
             mask: Optional boolean mask of shape (B, input_size).
                   True = keep, False = mask. If None, inferred from -1 values.
+            time_frac: Optional normalised timestep in [0, 1] (= t / (T-1)).
+                       Only used when use_time_conditioning=True.
         
         Returns:
             Tensor with masked positions replaced.
@@ -441,8 +464,13 @@ class MaskEmbedding(nn.Module):
             # Infer mask from -1 values
             mask = (x != -1.0)
         
-        # Create embedding tensor
-        embed = self.mask_embed.unsqueeze(0).expand_as(x)
+        # Base mask token, broadcast over batch
+        embed = self.mask_embed.unsqueeze(0).expand_as(x)  # (B, input_size)
+        
+        # Optionally add time-varying offset so masked joints differ each frame
+        if self.use_time_conditioning and time_frac is not None:
+            t_tensor = torch.full((1, 1), time_frac, device=x.device, dtype=x.dtype)
+            embed = embed + self.time_proj(t_tensor)  # (1, input_size) broadcasts over B
         
         # Replace masked positions
         x_masked = torch.where(mask, x, embed)
@@ -479,6 +507,8 @@ class MaskedGaussianGRU(nn.Module):
         batch_size: Batch size for initialization.
         device: Torch device.
         num_components: Number of Gaussian mixture components.
+        use_time_conditioning: If True, pass time_frac to MaskEmbedding so the
+            mask token varies per timestep. Default False.
     """
     
     def __init__(
@@ -490,6 +520,7 @@ class MaskedGaussianGRU(nn.Module):
         batch_size: int,
         device: torch.device,
         num_components: int = 2,
+        use_time_conditioning: bool = False,
     ):
         super().__init__()
         self.input_size = input_size
@@ -500,8 +531,11 @@ class MaskedGaussianGRU(nn.Module):
         self.device = device
         self.num_components = num_components
         
-        # Mask embedding
-        self.mask_embedding = MaskEmbedding(embed_dim=input_size)
+        # Mask embedding (optionally time-conditioned)
+        self.mask_embedding = MaskEmbedding(
+            embed_dim=input_size,
+            use_time_conditioning=use_time_conditioning,
+        )
         
         # Embedding layer
         self.embed = nn.Linear(input_size, hidden_size)
@@ -537,6 +571,7 @@ class MaskedGaussianGRU(nn.Module):
         self,
         inputs: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
+        time_frac: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Forward pass through masked encoder.
         
@@ -544,6 +579,8 @@ class MaskedGaussianGRU(nn.Module):
             inputs: Input tensor of shape (batch, input_size).
                     Masked positions can be marked with -1.
             mask: Optional boolean mask of shape (batch, input_size).
+            time_frac: Optional normalised timestep in [0, 1] (= t / (T-1)).
+                       Passed to MaskEmbedding when use_time_conditioning=True.
         
         Returns:
             Tuple of (weights, mus, log_vars):
@@ -551,8 +588,8 @@ class MaskedGaussianGRU(nn.Module):
                 - mus: Means of shape (B, K, latent_dim).
                 - log_vars: Log variances of shape (B, K, latent_dim).
         """
-        # Apply mask embedding
-        inputs = self.mask_embedding(inputs, mask)
+        # Apply mask embedding (time_frac used only when use_time_conditioning=True)
+        inputs = self.mask_embedding(inputs, mask, time_frac=time_frac)
         
         # Embed input
         embedded = self.embed(inputs.view(-1, self.input_size))
@@ -651,6 +688,9 @@ class LieVAE(nn.Module):
         num_components: Number of mixture components in masked encoder.
         use_lie: Whether to use Lie parameterization in decoder.
         time_counter: Whether to use time counter in conditioning.
+        use_time_mask: If True, the masked encoder's MaskEmbedding receives the
+            normalised timestep so it can produce a different token per frame.
+            Default False for backward compatibility with existing checkpoints.
     """
     
     def __init__(
@@ -667,6 +707,7 @@ class LieVAE(nn.Module):
         num_components: int = 2,
         use_lie: bool = True,
         time_counter: bool = True,
+        use_time_mask: bool = False,
     ):
         super().__init__()
         
@@ -681,6 +722,7 @@ class LieVAE(nn.Module):
         self.device = device
         self.use_lie = use_lie
         self.time_counter = time_counter
+        self.use_time_mask = use_time_mask
         
         # Compute input sizes
         # Input = pose + action + (optional) time
@@ -740,6 +782,7 @@ class LieVAE(nn.Module):
             batch_size=batch_size,
             device=device,
             num_components=num_components,
+            use_time_conditioning=use_time_mask,
         )
     
     def init_hidden(self, num_samples: Optional[int] = None):
@@ -759,3 +802,285 @@ class LieVAE(nn.Module):
         self.decoder.device = device
         self.masked_encoder.device = device
         return self
+
+    def forward(
+        self,
+        data: torch.Tensor,
+        cate_one_hot: torch.Tensor,
+        batch_masks: Optional[List] = None,
+        use_kl_qr: bool = False,
+        use_model_pred: bool = False,
+        skip_prob: float = 0.0,
+    ) -> Dict:
+        """Full recurrent forward pass over a motion sequence.
+
+        Processes a batch of motion sequences timestep-by-timestep through the
+        prior network, posterior network, and decoder, mirroring the Action2Motion
+        training scheme. Optionally runs the masked encoder for SHAP KL
+        regularisation (the KL-QR term).
+
+        Two operating modes, selected by ``use_model_pred``:
+
+        * **Teacher-forced** (``use_model_pred=False``): the ground-truth frame
+          ``data[:, t]`` is fed back as the autoregressive context for the next
+          step. Used during reconstruction evaluation and in ``generate_reconstructions``.
+        * **Autoregressive** (``use_model_pred=True``): the model's own prediction
+          ``x_pred`` is fed back. Used during validation to measure free-running
+          quality.
+
+        During training both modes can appear within a single epoch according to
+        ``tf_ratio`` (chosen once per batch before calling ``forward``).
+
+        Args:
+            data: Ground-truth motion sequence of shape ``(B, T, D)`` where
+                ``B`` is batch size, ``T`` is sequence length, and ``D`` is
+                pose dimension (num_joints * 3).
+            cate_one_hot: Action one-hot vectors of shape ``(B, num_actions)``.
+            batch_masks: Per-sample masking information for the KL-QR branch,
+                a list of length ``B``. Each element is one of:
+
+                * A boolean ``Tensor`` of shape ``(num_joints,)`` — spatial mask
+                  applied at every timestep (``True`` = keep joint).
+                * ``('temporal', strategy)`` — temporal-only mask where
+                  ``strategy`` is ``'first_third'``, ``'second_third'``, or
+                  ``'third_third'``. All joints kept; masking activates only in
+                  the specified temporal window.
+                * ``('spatiotemporal', spatial_mask, temporal_half)`` — combined
+                  spatial mask activated only in the specified half
+                  (``'first_half'`` or ``'second_half'``).
+
+                Ignored when ``use_kl_qr=False``. Pass ``None`` to skip the
+                masked-encoder branch entirely.
+            use_kl_qr: If ``True`` and ``batch_masks`` is not ``None``, run the
+                masked encoder and collect per-timestep KL-QR terms in the
+                returned ``kl_qr_list``. Default ``False``.
+            use_model_pred: If ``True``, use the decoder's own output as the
+                autoregressive prior input for the next timestep (free-running).
+                If ``False``, use the ground-truth frame (teacher-forced).
+                Default ``False``.
+            skip_prob: Probability of randomly skipping a timestep for loss
+                computation. The skip flag is stored in ``skips`` so the caller
+                can exclude skipped steps from the loss. ``0.0`` disables
+                skipping. Default ``0.0``.
+
+        Returns:
+            A dict with the following keys, each containing a list of length T:
+
+            * ``'reconstructions'``: ``List[Tensor(B, D)]`` — decoder outputs.
+              Retains gradients; detach before MPJPE or other no-grad metrics.
+            * ``'mus'``: ``List[Tensor(B, latent_dim)]`` — posterior means
+              ``q(z | x_t, a, t)``.
+            * ``'logvars'``: ``List[Tensor(B, latent_dim)]`` — posterior log
+              variances.
+            * ``'mu_ps'``: ``List[Tensor(B, latent_dim)]`` — prior means
+              ``p(z | x_{<t}, a, t)``.
+            * ``'logvar_ps'``: ``List[Tensor(B, latent_dim)]`` — prior log
+              variances.
+            * ``'skips'``: ``List[bool]`` — ``True`` when the timestep was
+              randomly skipped; the caller should exclude skipped steps from
+              reconstruction and KLD losses.
+            * ``'kl_qr_list'``: ``List[Tensor]`` — one scalar KL-QR term per
+              non-skipped timestep (empty list when ``use_kl_qr=False`` or
+              ``batch_masks`` is ``None``).
+        """
+        B, T, pose_dim = data.shape
+        device = data.device
+
+        # ------------------------------------------------------------------
+        # Stage 1: Initialise autoregressive state
+        # prior_vec represents the "previous frame" context fed to prior_net
+        # and the decoder. At t=0 there is no previous frame, so we start
+        # from an all-zeros vector — the model learns to interpret this as
+        # the beginning-of-sequence signal.
+        # ------------------------------------------------------------------
+        prior_vec = torch.zeros((B, pose_dim), device=device, requires_grad=False)
+
+        # Output accumulators — one entry appended per timestep.
+        reconstructions: List[torch.Tensor] = []
+        mus: List[torch.Tensor] = []
+        logvars: List[torch.Tensor] = []
+        mu_ps: List[torch.Tensor] = []
+        logvar_ps: List[torch.Tensor] = []
+        skips: List[bool] = []
+        kl_qr_list: List[torch.Tensor] = []
+
+        for t in range(T):
+
+            # --------------------------------------------------------------
+            # Stage 2: Build the conditioning vector [action | (optional) time]
+            # The action one-hot tells the model which activity class to
+            # generate. When time_counter=True, a normalised scalar t/(T-1)
+            # is appended so the GRU knows its position in the sequence
+            # (avoids the need for positional encodings). Both prior_net and
+            # posterior_net receive the same condition_vec.
+            # --------------------------------------------------------------
+            condition_vec = cate_one_hot
+            if self.time_counter:
+                time_counter = t / (T - 1) if T > 1 else 0.0
+                time_counter_vec = torch.full(
+                    (B, 1), time_counter, device=device, requires_grad=False
+                )
+                condition_vec = torch.cat([cate_one_hot, time_counter_vec], dim=1)
+
+            # --------------------------------------------------------------
+            # Stage 3: Posterior network  —  q(z | x_t, a, t)
+            # posterior_net encodes the "true" latent given the current
+            # observed frame x_t. During training, the KL divergence between
+            # q and p drives the prior to match the posterior over time, which
+            # is the VRNN training objective from Chung et al. (2015) and
+            # adopted by Action2Motion. We feed [data[:, t] | condition_vec].
+            #
+            # IMPORTANT — call order: posterior_net is intentionally called
+            # BEFORE prior_net so that the reparameterization RNG draws happen
+            # in the same sequence as the original training loop. Swapping the
+            # order would change z_t and make reconstructions differ even
+            # though mu/logvar are deterministic.
+            # --------------------------------------------------------------
+            h_posterior = torch.cat([data[:, t], condition_vec], dim=1)
+            z_t, mu, logvar, _ = self.posterior_net(h_posterior)
+
+            # --------------------------------------------------------------
+            # Stage 4: Prior network  —  p(z | x_{<t}, a, t)
+            # prior_net encodes the expected latent distribution given only
+            # information available at generation time: the previously decoded
+            # (or ground-truth) frame and the conditioning signal. This is the
+            # distribution used at *inference* time when no ground-truth is
+            # available. We feed [prior_vec | condition_vec].
+            # --------------------------------------------------------------
+            h_prior = torch.cat([prior_vec, condition_vec], dim=1)
+            _, mu_p, logvar_p, _ = self.prior_net(h_prior)
+
+            # --------------------------------------------------------------
+            # Stage 5: Decoder  —  p(x_t | z, x_{<t}, a, t)
+            # The decoder receives the prior context h_prior concatenated with
+            # the posterior sample z_t. It predicts the pose at the current
+            # timestep. Using z_t (from the posterior) during training means
+            # the decoder sees the information-rich latent; using z_t from
+            # prior_net at inference time gives the generative model.
+            # DecoderGRULie applies a two-stage tanh to bound rotation params
+            # to [-π, π] via the Lie algebra parameterisation.
+            # --------------------------------------------------------------
+            h_decoder = torch.cat([h_prior, z_t], dim=1)
+            x_pred, _ = self.decoder(h_decoder)
+
+            # --------------------------------------------------------------
+            # Stage 6: Masked encoder  —  KL-QR branch (SHAP regularisation)
+            # r(z | x_S, a, t) encodes the latent distribution achievable
+            # from a *coalition* S (subset) of joints. Minimising
+            # KL(q || r) during training forces the posterior to stay close
+            # to what the masked encoder can produce, making the learned
+            # representation robust to feature absence — a prerequisite for
+            # valid SHAP values on the data manifold (Frye et al., 2021).
+            #
+            # batch_masks[b] describes which joints/timesteps are visible
+            # for sample b (three formats — see docstring). We resolve each
+            # per-sample mask for the current timestep t, build a batched
+            # (B, V, 3) masked frame, pass it through masked_encoder, and
+            # compute the KL divergence against the posterior.
+            # --------------------------------------------------------------
+            if use_kl_qr and batch_masks is not None:
+                num_joints_v = pose_dim // 3
+
+                # TODO: instead of making pre-determined masks, can we instead use the 
+                # sequence to compute correlated groups of joints and use those as masks?
+                # TODO: can we derive the masks from a hypergraph of joint membership? Some
+                # hyperedges being anatomical and some being functional?
+
+                # keep[b, j] = True means joint j is visible for sample b at
+                # this timestep. Initialise to all-keep, then apply mask logic.
+                keep = torch.ones(B, num_joints_v, dtype=torch.bool, device=device)
+                for b in range(B):
+                    mask_info = batch_masks[b]
+                    temporal_mask_active = True
+                    if isinstance(mask_info, tuple):
+                        if mask_info[0] == 'temporal':
+                            # Pure temporal: mask activates only in the
+                            # specified third of the sequence; joint pattern
+                            # stays fully visible (keep[b] remains True).
+                            strategy = mask_info[1]
+                            if strategy == 'first_third':
+                                temporal_mask_active = (t < T // 3)
+                            elif strategy == 'second_third':
+                                temporal_mask_active = (T // 3 <= t < 2 * T // 3)
+                            else:  # 'third_third'
+                                temporal_mask_active = (t >= 2 * T // 3)
+                            # temporal-only: keep all joints (keep[b] stays True)
+                        elif mask_info[0] == 'spatiotemporal':
+                            # Combined: spatial pattern applied only in the
+                            # specified half of the sequence.
+                            spatial_mask = mask_info[1]
+                            temporal_half = mask_info[2]
+                            if temporal_half == 'first_half':
+                                temporal_mask_active = (t < T // 2)
+                            else:
+                                temporal_mask_active = (t >= T // 2)
+                            if temporal_mask_active:
+                                keep[b] = spatial_mask
+                    else:
+                        # Spatial-only mask: same joint pattern for all t.
+                        if temporal_mask_active:
+                            keep[b] = mask_info
+
+                # Build masked frame: joints where keep=False are replaced
+                # with -1. MaskEmbedding in masked_encoder will substitute
+                # learned embeddings for these sentinel values.
+                x_t = data[:, t].view(B, num_joints_v, 3)
+                x_t_masked_batch = x_t.clone()
+                x_t_masked_batch[~keep.unsqueeze(-1).expand(-1, -1, 3)] = -1.0
+                x_t_masked_batch = x_t_masked_batch.view(B, pose_dim)
+
+                # Forward through masked encoder, passing normalised timestep
+                # so the mask token can vary per frame when use_time_mask=True.
+                h_masked = torch.cat([x_t_masked_batch, condition_vec], dim=1)
+                time_frac = t / (T - 1) if T > 1 else 0.0
+                weights_r, mus_r, logvars_r = self.masked_encoder(
+                    h_masked, time_frac=time_frac
+                )
+
+                # KL(q || r): Monte-Carlo estimate via kl_gaussian_mixture.
+                kl_qr = kl_gaussian_mixture(
+                    mu, logvar,
+                    weights_r, mus_r, logvars_r,
+                    reduction='mean',
+                )
+                kl_qr_list.append(kl_qr)
+
+            # --------------------------------------------------------------
+            # Stage 7: Skip logic
+            # With probability skip_prob, this timestep is flagged so the
+            # caller can exclude it from the MSE and KLD loss accumulation.
+            # Skipping random frames acts as a regulariser during training and
+            # is disabled (skip_prob=0) at validation and inference time.
+            # --------------------------------------------------------------
+            is_skip = random.random() < skip_prob
+
+            reconstructions.append(x_pred)
+            mus.append(mu)
+            logvars.append(logvar)
+            mu_ps.append(mu_p)
+            logvar_ps.append(logvar_p)
+            skips.append(is_skip)
+
+            # --------------------------------------------------------------
+            # Stage 8: Autoregressive update — select next prior_vec
+            # Teacher-forced (use_model_pred=False): feed back the ground-
+            # truth frame. Prevents error accumulation during training and
+            # gives clean reconstruction quality estimates.
+            # Autoregressive (use_model_pred=True): feed back the model's
+            # own prediction, simulating free-running generation. Used during
+            # validation to measure realistic generation quality.
+            # --------------------------------------------------------------
+            if use_model_pred:
+                prior_vec = x_pred
+            else:
+                prior_vec = data[:, t]
+
+        return {
+            'reconstructions': reconstructions,
+            'mus': mus,
+            'logvars': logvars,
+            'mu_ps': mu_ps,
+            'logvar_ps': logvar_ps,
+            'skips': skips,
+            'kl_qr_list': kl_qr_list,
+        }

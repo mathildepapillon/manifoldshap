@@ -12,7 +12,10 @@ from .perturbation_viz import (
     generate_manifold_perturbation,
     create_perturbation_mask,
     visualize_perturbations,
+    visualize_perturbations_multi_action,
+    animate_perturbations,
 )
+from .validation_visualization import generate_validation_visualizations
 
 __all__ = [
     'reshape_pose',
@@ -24,4 +27,7 @@ __all__ = [
     'generate_manifold_perturbation',
     'create_perturbation_mask',
     'visualize_perturbations',
+    'visualize_perturbations_multi_action',
+    'animate_perturbations',
+    'generate_validation_visualizations',
 ]

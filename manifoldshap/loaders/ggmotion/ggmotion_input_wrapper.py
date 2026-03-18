@@ -6,6 +6,7 @@ ensuring Lie VAE is trained on EXACTLY the same data that GGMotion processes.
 For SHAP analysis: wrapper[i] == ggmotion[i].input_seq (guaranteed)
 """
 
+import hashlib
 import sys
 from pathlib import Path
 from typing import Dict, Any, List
@@ -36,6 +37,74 @@ except ImportError as e:
     print(f"Warning: Could not import GGMotion datasets: {e}")
     print("Make sure GGMotion is available at /home/papillon/code/GGMotion")
     GGMOTION_AVAILABLE = False
+
+
+def _compute_cmu_action_labels(ggmotion_dataset) -> np.ndarray:
+    """Reconstruct per-sample 0-indexed action labels for CMU_Motion3D.
+
+    CMU_Motion3D does not store action_labels (unlike H36motion3D). This helper
+    replicates the sliding-window counting logic inside load_data_cmu_3d so that
+    the resulting label array is aligned 1-to-1 with ggmotion_dataset.used_seqs.
+
+    The CMU data directory has one subdirectory per action, each containing
+    numbered .txt subaction files:
+        {path_to_data}/{action}/{action}_{subaction_idx}.txt
+
+    For the train split: n_samples = num_frames - seq_len + 1  (sliding windows)
+    For the test  split: n_samples = number of test windows determined by test_manner
+
+    Args:
+        ggmotion_dataset: An instance of CMU_Motion3D.
+
+    Returns:
+        np.ndarray of shape (S,) with dtype int64, where S == len(ggmotion_dataset).
+    """
+    import os
+
+    # CMU_Motion3D canonical action list (order matches load_data_cmu_3d iteration)
+    CMU_ACTIONS = [
+        "basketball", "basketball_signal", "directing_traffic",
+        "jumping", "running", "soccer", "walking", "washwindow",
+    ]
+
+    path_to_data = ggmotion_dataset.path_to_data
+    split = ggmotion_dataset.split          # 0 = train, else test
+    input_n = ggmotion_dataset.input_n
+    output_n = ggmotion_dataset.output_n
+    seq_len = input_n + output_n
+
+    split_dir = os.path.join(path_to_data, 'train' if split == 0 else 'test')
+
+    action_labels = []
+    for action_idx, action in enumerate(CMU_ACTIONS):
+        action_dir = os.path.join(split_dir, action)
+        if not os.path.isdir(action_dir):
+            continue
+
+        txt_files = [f for f in os.listdir(action_dir) if f.endswith('.txt')]
+        n_subactions = len(txt_files)
+
+        for sub_acts in range(1, n_subactions + 1):
+            filename = os.path.join(action_dir, f'{action}_{sub_acts}.txt')
+            if not os.path.isfile(filename):
+                continue
+            # Count raw frames — load only the line count, not the data
+            with open(filename, 'r') as fh:
+                n_raw_frames = sum(1 for _ in fh)
+            # Mirror load_data_cmu_3d: downsample by sample_rate (default 2)
+            sample_rate = getattr(ggmotion_dataset, 'sample_rate', 2)
+            num_frames = len(range(0, n_raw_frames, sample_rate))
+            if num_frames < seq_len:
+                continue
+            n_samples = num_frames - seq_len + 1
+            action_labels.extend([action_idx] * n_samples)
+
+    labels = np.array(action_labels, dtype=np.int64)
+    unique, counts = np.unique(labels, return_counts=True)
+    print(f"CMU action labels reconstructed: {len(labels)} samples total")
+    for idx, cnt in zip(unique, counts):
+        print(f"  action {idx} ({CMU_ACTIONS[idx]}): {cnt} samples")
+    return labels
 
 
 class GGMotionInputWrapper(Dataset):
@@ -97,6 +166,12 @@ class GGMotionInputWrapper(Dataset):
         else:
             raise ValueError(f"Unknown dataset type: {dataset_type}")
         
+        # Inject CMU action labels — CMU_Motion3D does not store action_labels,
+        # so we reconstruct them by replicating load_data_cmu_3d's file-counting logic.
+        if dataset_type == 'cmu' and not hasattr(ggmotion_dataset, 'action_labels'):
+            action_labels = _compute_cmu_action_labels(ggmotion_dataset)
+            ggmotion_dataset.action_labels = action_labels
+
         # Handle normalization statistics
         if self.normalize:
             if precomputed_mean is not None and precomputed_std is not None:
@@ -109,7 +184,7 @@ class GGMotionInputWrapper(Dataset):
                 # Compute statistics from this dataset
                 print(f"Computing normalization statistics for {dataset_type}...")
                 self._compute_normalization_stats()
-        
+
         print(f"Created GGMotion wrapper for {dataset_type}")
         print(f"  Samples: {len(ggmotion_dataset)}")
         print(f"  Input shape per sample: (10, {self.dim})")
@@ -193,15 +268,76 @@ class GGMotionInputWrapper(Dataset):
         # Convert to tensor
         x = torch.from_numpy(input_flat).float()
         
-        # Create dummy labels (3DPW doesn't have action labels)
-        y_onehot = torch.zeros(self.num_classes).float()
-        y_onehot[0] = 1.0
+        # Action label: use real labels for H36M/CMU when available, dummy for 3DPW
+        action_labels = getattr(self.ggmotion_dataset, 'action_labels', None)
+        if self.dataset_type in ('h36m', 'cmu') and action_labels is not None:
+            y = int(action_labels[idx])
+            y_onehot = torch.zeros(self.num_classes).float()
+            y_onehot[y] = 1.0
+        else:
+            # 3DPW or datasets without action labels
+            y = 0
+            y_onehot = torch.zeros(self.num_classes).float()
+            y_onehot[0] = 1.0
         
         return {
             'x': x,            # (10, D) - optionally normalized
-            'y': 0,            # Dummy label
+            'y': y,
             'y_onehot': y_onehot,
             'idx': idx,        # Critical: maps back to GGMotion index
+        }
+
+
+class H36MCachedDataset(Dataset):
+    """Dataset that loads H36M data from a precomputed NPZ cache.
+
+    Returns the same sample format as GGMotionInputWrapper (x, y, y_onehot, idx)
+    and exposes .mean / .std for validation precomputation. Used when cache exists
+    so we skip GGMotion loading entirely.
+    """
+    CACHE_VERSION = 1
+    NUM_CLASSES = 15
+    DIM = 66
+
+    def __init__(
+        self,
+        data: np.ndarray,
+        actions: np.ndarray,
+        mean: float,
+        std: float,
+        normalize: bool = True,
+        precomputed_mean: float = None,
+        precomputed_std: float = None,
+    ):
+        # data: (N, 10, 66) float32 un-normalized; actions: (N,) int
+        self.data = np.asarray(data, dtype=np.float32)
+        self.actions = np.asarray(actions, dtype=np.int64)
+        self.normalize = normalize
+        self.num_classes = self.NUM_CLASSES
+        self.dim = self.DIM
+        if normalize and precomputed_mean is not None and precomputed_std is not None:
+            self.mean = float(precomputed_mean)
+            self.std = float(precomputed_std)
+        else:
+            self.mean = float(mean)
+            self.std = float(std)
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        x_raw = self.data[idx].copy()
+        if self.normalize:
+            x_raw = (x_raw - self.mean) / self.std
+        x = torch.from_numpy(x_raw).float()
+        y = int(self.actions[idx])
+        y_onehot = torch.zeros(self.num_classes).float()
+        y_onehot[y] = 1.0
+        return {
+            'x': x,
+            'y': y,
+            'y_onehot': y_onehot,
+            'idx': idx,
         }
 
 
@@ -266,6 +402,45 @@ def create_h36m_lie_dataset(
     """
     if not GGMOTION_AVAILABLE:
         raise ImportError("GGMotion not available")
+
+    use_cache = kwargs.pop('use_cache', True)
+
+    # Try load from cache (when use_cache and cache exists and is valid)
+    if use_cache:
+        try:
+            abs_data_path = Path(data_path).resolve()
+            key_str = f"{abs_data_path}_{split}_{input_n}_{output_n}_{scale}_{sample_rate}_{aug}"
+            key = hashlib.sha256(key_str.encode()).hexdigest()[:16]
+            cache_dir = abs_data_path / '.h36m_cache'
+            cache_path = cache_dir / f'{key}.npz'
+            if cache_path.exists():
+                z = np.load(cache_path)
+                try:
+                    data = np.asarray(z['data'], dtype=np.float32).copy()
+                    actions = np.asarray(z['actions'], dtype=np.int64).copy()
+                    mean = float(z['mean'])
+                    std = float(z['std'])
+                    version = int(z.get('version', 0))
+                finally:
+                    z.close()
+                if (version == H36MCachedDataset.CACHE_VERSION
+                        and data.ndim == 3
+                        and data.shape[1:] == (10, 66)
+                        and len(actions) == len(data)):
+                    cached = H36MCachedDataset(
+                        data=data,
+                        actions=actions,
+                        mean=mean,
+                        std=std,
+                        normalize=normalize,
+                        precomputed_mean=precomputed_mean,
+                        precomputed_std=precomputed_std,
+                    )
+                    print(f"H36M loaded from cache: {cache_path} ({len(cached)} samples)")
+                    return cached
+                # else: invalid version or shape, fall through
+        except Exception as e:
+            print(f"H36M cache load failed, loading from scratch: {e}")
     
     # #region agent log
     import json
@@ -295,9 +470,42 @@ def create_h36m_lie_dataset(
     print(f"GGMotion H36M dataset created: {len(ggmotion_ds)} samples")
     
     # Wrap for Lie VAE with normalization
-    return GGMotionInputWrapper(ggmotion_ds, 'h36m', normalize=normalize,
-                                 precomputed_mean=precomputed_mean,
-                                 precomputed_std=precomputed_std)
+    wrapper = GGMotionInputWrapper(ggmotion_ds, 'h36m', normalize=normalize,
+                                   precomputed_mean=precomputed_mean,
+                                   precomputed_std=precomputed_std)
+
+    # Try write cache for next time (when use_cache and we have mean/std)
+    if use_cache and normalize and getattr(wrapper, 'mean', None) is not None and getattr(wrapper, 'std', None) is not None:
+        try:
+            abs_data_path = Path(data_path).resolve()
+            key_str = f"{abs_data_path}_{split}_{input_n}_{output_n}_{scale}_{sample_rate}_{aug}"
+            key = hashlib.sha256(key_str.encode()).hexdigest()[:16]
+            cache_dir = abs_data_path / '.h36m_cache'
+            cache_path = cache_dir / f'{key}.npz'
+            n = len(wrapper)
+            data_list = []
+            actions_list = []
+            for idx in range(n):
+                sample = wrapper[idx]
+                x_raw = sample['x'].numpy() * wrapper.std + wrapper.mean
+                data_list.append(x_raw)
+                actions_list.append(sample['y'])
+            np_data = np.stack(data_list, axis=0).astype(np.float32)
+            np_actions = np.array(actions_list, dtype=np.int64)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                cache_path,
+                data=np_data,
+                actions=np_actions,
+                mean=np.float64(wrapper.mean),
+                std=np.float64(wrapper.std),
+                version=H36MCachedDataset.CACHE_VERSION,
+            )
+            print(f"H36M cache written: {cache_path}")
+        except Exception as e:
+            print(f"H36M cache write failed: {e}")
+
+    return wrapper
 
 
 def create_3dpw_lie_dataset(
@@ -407,8 +615,12 @@ def create_cmu_lie_dataset(
         hop=-1,
     )
     
+    # Store sample_rate on the dataset so _compute_cmu_action_labels can read it.
+    # CMU_Motion3D does not persist this attribute itself.
+    ggmotion_ds.sample_rate = sample_rate
+
     print(f"GGMotion CMU dataset created: {len(ggmotion_ds)} samples")
-    
+
     return GGMotionInputWrapper(ggmotion_ds, 'cmu', normalize=normalize,
                                  precomputed_mean=precomputed_mean,
                                  precomputed_std=precomputed_std)
